@@ -1,14 +1,9 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { isStrongPassword } from 'class-validator';
-import { Inject } from '@nestjs/common';
-import { sql } from 'drizzle-orm';
-import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import { RoleType } from '@/enums';
 import { IdType } from '@/interfaces/id.type';
-import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
-import * as schema from '@/common/drizzle/schema';
 import { User } from '../users/domain/entities';
 import { PasswordService } from '@libs/auth/password.service';
 import { RolesSeedService } from './roles-seed.service';
@@ -24,19 +19,9 @@ export class UserSeedService {
     private readonly userRoleRepository: UserRoleRepository,
     private readonly rolesSeedService: RolesSeedService,
     private readonly passwordService: PasswordService,
-    @Inject(DRIZZLE_CONNECTION)
-    private readonly db: NodePgDatabase<typeof schema>,
   ) {}
 
   async seedIfEmpty(): Promise<IdType> {
-    if (process.env.NODE_ENV === 'test') {
-      await this.db.execute(sql.raw('TRUNCATE TABLE "user", "role_permission", "user_role", "refresh" CASCADE'));
-
-      // Clear cache after TRUNCATE
-      this.logger.debug('Clearing cache after TRUNCATE');
-      await this.userRoleRepository.clearCache();
-    }
-
     // Initialize roles
     this.logger.debug('Seeding roles');
     await this.rolesSeedService.seedRolesIfEmpty();

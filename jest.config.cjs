@@ -1,26 +1,24 @@
-/* eslint-disable */
 const { pathsToModuleNameMapper } = require('ts-jest');
 const { compilerOptions } = require('./tsconfig.json');
-
 module.exports = {
   preset: 'ts-jest',
   testEnvironment: 'node',
   testTimeout: 30000,
   verbose: true,
   rootDir: './',
-  moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx', 'json'],
+  moduleFileExtensions: ['ts', 'mts', 'cts', 'tsx', 'js', 'mjs', 'cjs', 'jsx', 'json'],
+  extensionsToTreatAsEsm: ['.mts'],
   moduleNameMapper: pathsToModuleNameMapper(compilerOptions.paths, { prefix: '<rootDir>/' }),
   transform: {
-    '^.+\\.[tj]sx?$': ['ts-jest', { diagnostics: false }],
+    '^.+\\.[cm]?[tj]sx?$': ['ts-jest', { tsconfig: 'tsconfig.test.json', diagnostics: true }],
   },
-  // Unit specs live next to their source files under apps/
-  testMatch: ['<rootDir>/apps/**/*.spec.ts'],
-  testPathIgnorePatterns: [
-    '<rootDir>/node_modules/',
-    '<rootDir>/dist/',
-  ],
+  // Relative globs avoid escaped Windows paths, including hidden parent directories.
+  testMatch: ['**/apps/**/*.spec.ts', '**/libs/**/*.spec.ts', '**/test/unit/**/*.spec.ts'],
+  testPathIgnorePatterns: ['/node_modules/', '/dist/'],
   collectCoverageFrom: [
-    'apps/backend/src/**/*.ts',
+    'apps/backend/src/**/*.{ts,mts,cts}',
+    'apps/auth-service/src/**/*.{ts,mts,cts}',
+    'libs/**/*.{ts,mts,cts}',
     '!apps/backend/src/**/*.module.ts',
     '!apps/backend/src/**/*.dto.ts',
     '!apps/backend/src/**/*.schema.ts',
@@ -28,11 +26,8 @@ module.exports = {
     '!apps/backend/src/common/drizzle/schema/**',
     '!apps/backend/src/common/drizzle/drizzle.provider.ts',
     '!apps/backend/src/options/**',
+    '!apps/auth-service/src/**/*.module.ts',
+    '!apps/auth-service/src/main.ts',
   ],
-  coverageThreshold: {
-    global: {
-      lines: 85,
-      branches: 85,
-    },
-  },
+  coverageThreshold: { global: { lines: 85, branches: 85 } },
 };

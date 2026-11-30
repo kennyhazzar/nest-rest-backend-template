@@ -1,5 +1,6 @@
 import { NotFoundException } from '@nestjs/common';
 import { Test, TestingModule } from '@nestjs/testing';
+import { RoleType } from '@/enums/role-type.enum';
 
 import { AuthTokenVersionService } from '../../infrastructure/services';
 import { User } from '../../domain/entities';
@@ -97,7 +98,7 @@ function makeUser(overrides: Partial<User> = {}): User {
   user.role = {
     id: user.roleId,
     name: 'User',
-    type: 'user',
+    type: RoleType.USER,
   };
 
   return Object.assign(user, overrides);

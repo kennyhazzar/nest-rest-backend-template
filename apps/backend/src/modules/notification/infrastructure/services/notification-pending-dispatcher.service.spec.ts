@@ -1,3 +1,5 @@
+import { Test } from '@nestjs/testing';
+
 import { NotificationType } from '@/enums/notification-type.enum';
 import { Notification } from '../../domain/entities';
 import { NotificationChannel, NotificationDeliveryStatus } from '../../domain/enums';
@@ -8,9 +10,9 @@ import { NotificationPendingDispatcherService } from './notification-pending-dis
 describe('NotificationPendingDispatcherService', () => {
   let service: NotificationPendingDispatcherService;
   let notificationRepository: jest.Mocked<NotificationRepository>;
-  let dispatchService: jest.Mocked<NotificationDispatchService>;
+  let dispatchService: jest.Mocked<Pick<NotificationDispatchService, 'enqueue'>>;
 
-  beforeEach(() => {
+  beforeEach(async () => {
     notificationRepository = {
       create: jest.fn(),
       findById: jest.fn(),
@@ -29,7 +31,14 @@ describe('NotificationPendingDispatcherService', () => {
       enqueue: jest.fn().mockResolvedValue(undefined),
     };
 
-    service = new NotificationPendingDispatcherService(notificationRepository, dispatchService);
+    const module = await Test.createTestingModule({
+      providers: [
+        NotificationPendingDispatcherService,
+        { provide: NotificationRepository, useValue: notificationRepository },
+        { provide: NotificationDispatchService, useValue: dispatchService },
+      ],
+    }).compile();
+    service = module.get(NotificationPendingDispatcherService);
   });
 
   afterEach(() => {

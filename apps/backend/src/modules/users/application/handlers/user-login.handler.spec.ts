@@ -5,7 +5,8 @@ import { Test, TestingModule } from '@nestjs/testing';
 import { FastifyReply, FastifyRequest } from 'fastify';
 
 import { LoginFailureReason, LoginResponse } from '@libs/contracts/auth';
-import { User, type IUserRole } from '../../domain/entities';
+import { RoleType } from '@/enums/role-type.enum';
+import { User } from '../../domain/entities';
 import { UserRepository } from '../../domain/repositories';
 import { AuthGatewayPort } from '../../domain/services/auth-gateway.port';
 import { UserLoginCommand } from '../commands';
@@ -52,7 +53,9 @@ describe('LoginUserHandler', () => {
   });
 
   function login(): Promise<unknown> {
-    return handler.execute(new UserLoginCommand({ email: 'admin@example.com', password: 'WrongPassword123!' }, request, reply));
+    return handler.execute(
+      new UserLoginCommand({ email: 'admin@example.com', password: 'WrongPassword123!' }, request, reply),
+    );
   }
 
   function mockLoginResult(overrides: Partial<LoginResponse>): void {
@@ -149,8 +152,8 @@ function makeUser(overrides: Partial<User> = {}): User {
   user.role = {
     id: 'role-1',
     name: 'Admin',
-    type: 'admin',
-  } as IUserRole;
+    type: RoleType.ADMIN,
+  };
 
   return Object.assign(user, overrides);
 }

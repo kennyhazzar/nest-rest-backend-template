@@ -1,3 +1,6 @@
+import { QueryBus } from '@nestjs/cqrs';
+import { Test } from '@nestjs/testing';
+
 import { NotificationType } from '@/enums/notification-type.enum';
 import { NotificationCreateHandler } from './notification-create.handler';
 import { NotificationCreateCommand } from '../commands/notification-create.command';
@@ -9,8 +12,8 @@ import { NotificationDispatchService } from '../../infrastructure/services/notif
 describe('NotificationCreateHandler', () => {
   let handler: NotificationCreateHandler;
   let notificationRepository: jest.Mocked<NotificationRepository>;
-  let dispatchService: jest.Mocked<NotificationDispatchService>;
-  let queryBus: { execute: jest.Mock };
+  let dispatchService: jest.Mocked<Pick<NotificationDispatchService, 'enqueue'>>;
+  let queryBus: jest.Mocked<Pick<QueryBus, 'execute'>>;
 
   const basePayload = {
     userId: 'user-1',
@@ -20,7 +23,7 @@ describe('NotificationCreateHandler', () => {
     metadata: { entityId: 'entity-1' },
   };
 
-  beforeEach(() => {
+  beforeEach(async () => {
     notificationRepository = {
       create: jest.fn(),
       findById: jest.fn(),
@@ -41,7 +44,15 @@ describe('NotificationCreateHandler', () => {
 
     queryBus = { execute: jest.fn().mockResolvedValue({ id: basePayload.userId }) };
 
-    handler = new NotificationCreateHandler(notificationRepository, dispatchService, queryBus as any);
+    const module = await Test.createTestingModule({
+      providers: [
+        NotificationCreateHandler,
+        { provide: NotificationRepository, useValue: notificationRepository },
+        { provide: NotificationDispatchService, useValue: dispatchService },
+        { provide: QueryBus, useValue: queryBus },
+      ],
+    }).compile();
+    handler = module.get(NotificationCreateHandler);
   });
 
   afterEach(() => {

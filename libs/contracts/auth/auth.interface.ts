@@ -1,4 +1,10 @@
 import type { Observable } from 'rxjs';
+import type {
+  ChangePasswordFailureReason,
+  LoginFailureReason,
+  RefreshTokensFailureReason,
+  ResetPasswordFailureReason,
+} from './failure-reasons';
 
 export interface LoginRequest {
   email: string;
@@ -14,7 +20,7 @@ export interface LoginResponse {
   csrfToken: string;
   userId: string;
   email: string;
-  failureReason: string;
+  failureReason: LoginFailureReason | '';
   lockedUntil: string;
   requiresCaptcha: boolean;
 }
@@ -30,7 +36,7 @@ export interface RefreshTokensResponse {
   accessToken: string;
   refreshToken: string;
   csrfToken: string;
-  failureReason: string;
+  failureReason: RefreshTokensFailureReason | '';
 }
 
 export interface LogoutRequest {
@@ -58,7 +64,7 @@ export interface ResetPasswordRequest {
 export interface ResetPasswordResponse {
   success: boolean;
   userId: string;
-  failureReason: string;
+  failureReason: ResetPasswordFailureReason | '';
 }
 
 export interface ChangePasswordRequest {
@@ -69,7 +75,7 @@ export interface ChangePasswordRequest {
 
 export interface ChangePasswordResponse {
   success: boolean;
-  failureReason: string;
+  failureReason: ChangePasswordFailureReason | '';
 }
 
 /**

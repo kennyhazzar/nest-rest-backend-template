@@ -1,0 +1,42 @@
+name: Strict coverage objective
+
+# This is intentionally separate from the component regression gate.
+# It fails until all three components reach 85% lines and branches.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  strict-coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Activate the integrity-pinned package manager
+        run: |
+          corepack enable
+          corepack install
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Enforce the unchanged strict objective
+        run: pnpm test:coverage:strict
+      - name: Preserve strict coverage diagnostics even when the target fails
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: strict-coverage-objective
+          path: coverage/
+          if-no-files-found: ignore
+          retention-days: 7

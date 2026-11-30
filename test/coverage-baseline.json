@@ -1,0 +1,75 @@
+{
+  "schemaVersion": 1,
+  "objective": {
+    "lines": 85,
+    "branches": 85
+  },
+  "components": {
+    "backend": {
+      "statements": {
+        "total": 3923,
+        "covered": 953,
+        "pct": 24.29
+      },
+      "branches": {
+        "total": 2419,
+        "covered": 395,
+        "pct": 16.32
+      },
+      "functions": {
+        "total": 715,
+        "covered": 115,
+        "pct": 16.08
+      },
+      "lines": {
+        "total": 3534,
+        "covered": 894,
+        "pct": 25.29
+      }
+    },
+    "auth-service": {
+      "statements": {
+        "total": 462,
+        "covered": 0,
+        "pct": 0
+      },
+      "branches": {
+        "total": 295,
+        "covered": 0,
+        "pct": 0
+      },
+      "functions": {
+        "total": 57,
+        "covered": 0,
+        "pct": 0
+      },
+      "lines": {
+        "total": 435,
+        "covered": 0,
+        "pct": 0
+      }
+    },
+    "libs": {
+      "statements": {
+        "total": 143,
+        "covered": 59,
+        "pct": 41.25
+      },
+      "branches": {
+        "total": 50,
+        "covered": 14,
+        "pct": 28
+      },
+      "functions": {
+        "total": 28,
+        "covered": 7,
+        "pct": 25
+      },
+      "lines": {
+        "total": 139,
+        "covered": 59,
+        "pct": 42.44
+      }
+    }
+  }
+}

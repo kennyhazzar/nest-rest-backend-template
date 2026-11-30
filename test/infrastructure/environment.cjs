@@ -1,0 +1,570 @@
+// @ts-check
+const { randomBytes } = require('node:crypto');
+const { mkdtempSync, writeFileSync, rmSync } = require('node:fs');
+const net = require('node:net');
+const os = require('node:os');
+const path = require('node:path');
+const { S3Client, CreateBucketCommand, PutBucketVersioningCommand } = require('@aws-sdk/client-s3');
+const {
+  OWNER,
+  OWNER_LABEL,
+  RUN_LABEL,
+  NONCE_LABEL,
+  ROLE_LABEL,
+  nonceHash,
+  docker,
+  assertOwnedDatabase,
+} = require('./ownership.cjs');
+const {
+  waitFor,
+  tcpReady,
+  withDeadline,
+  withPostgres,
+  postgresReady,
+  redisReady,
+  httpReady,
+} = require('./readiness.cjs');
+const { runNode, stopChild } = require('./processes.cjs');
+const { networkPolicy, allocateNetwork } = require('./network.cjs');
+
+const ROOT = path.resolve(__dirname, '../..');
+/** @typedef {{id: string, name: string, ports: Record<string, number>}} OwnedContainer */
+/** @typedef {'integration' | 'e2e' | 'docker-smoke'} Tier */
+const images = {
+  // Same locally verified images as the project stack, pinned for repeatable fixtures.
+  postgres: 'postgres:17-alpine@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73',
+  redis: 'redis:8-alpine@sha256:becdda6c7f4b3fb42e42fd7f120bbf5c54c4caaaf16f26da24e4563d2c1f0576',
+  minio: 'minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e',
+  mailpit: 'axllent/mailpit@sha256:c96991d9bef73594c246d89ca81411d4e916f03e76a7d2d72fa2ab5dd3c9ce24',
+};
+
+async function freePort() {
+  return new Promise((resolve, reject) => {
+    const server = net.createServer();
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const address = server.address();
+      if (!address || typeof address === 'string') {
+        server.close();
+        reject(new Error('No ephemeral port'));
+        return;
+      }
+      server.close((error) => (error ? reject(error) : resolve(address.port)));
+    });
+  });
+}
+
+/** @param {Tier} tier @param {string} runId @param {import('./ownership.cjs').TestDsn} dsn @param {Record<string, OwnedContainer>} containers @param {number} authPort */
+function configuration(tier, runId, dsn, containers, authPort) {
+  const full = tier !== 'integration';
+  const secret = () => randomBytes(32).toString('hex');
+  return {
+    log: { level: 'warn', colorize: false, file: { enabled: false } },
+    settings: { language: 'en', locale: 'en-US', country: 'US' },
+    admin: { email: `${runId}@example.test`, password: `M0!${secret()}aA1` },
+    host: { hostname: '127.0.0.1', port: 0, origin: 'http://127.0.0.1', environment: 'test' },
+    swagger: { enabled: true, path: 'api/docs' },
+    database: {
+      username: dsn.user,
+      password: dsn.password,
+      host: dsn.host,
+      port: dsn.port,
+      db: dsn.database,
+      ssl: false,
+      poolMax: 4,
+    },
+    redis: { host: '127.0.0.1', port: containers.redis.ports['6379'], password: secret() },
+    jwt: {
+      algorithm: 'sha512',
+      algorithmJwt: 'HS256',
+      access: { token: secret(), expires: '15min', jwtAlgorithm: 'HS256' },
+      refresh: { token: secret(), expires: '7days', jwtAlgorithm: 'HS512' },
+    },
+    security: { encryptionKey: secret() },
+    grpc: { authService: { port: authPort, url: `127.0.0.1:${authPort}` } },
+    auth: {
+      mode: 'HYBRID',
+      csrf: { enabled: true },
+      cookies: {
+        accessToken: { name: 'accessToken', httpOnly: true, secure: false, sameSite: 'lax', maxAge: 900000 },
+        refreshToken: { name: 'refreshToken', httpOnly: true, secure: false, sameSite: 'lax', maxAge: 604800000 },
+        csrf: { name: 'csrf-token', httpOnly: false, secure: false, sameSite: 'lax', maxAge: 604800000 },
+      },
+    },
+    mailer: {
+      host: '127.0.0.1',
+      port: full ? containers.mailpit.ports['1025'] : 0,
+      secure: false,
+      user: 'm0',
+      pass: secret(),
+      from: 'm0@example.test',
+    },
+    s3: {
+      endpoint: `http://127.0.0.1:${full ? containers.minio.ports['9000'] : 0}`,
+      accessKey: `m0${randomBytes(8).toString('hex')}`,
+      secretKey: secret(),
+      bucket: `m0-${runId}`,
+      region: 'us-east-1',
+      forcePathStyle: true,
+      signedUrlExpires: 300,
+    },
+    graylog: { enabled: false },
+  };
+}
+
+/**
+ * Wait for in-flight work to unwind before removing resources. In particular a
+ * Docker mutation may complete after interruption; cleanup must observe its result.
+ * @template {{signal: AbortSignal, abort: () => void, cleanup: () => Promise<void>, children: import('node:child_process').ChildProcess[]}} Context
+ * @template Result
+ * @param {Context} context @param {(context: Context) => Promise<Result>} work
+ * @param {import('node:events').EventEmitter} [signals] @param {(code: number) => void} [setExitCode]
+ * @returns {Promise<Result>}
+ */
+async function runWithContext(
+  context,
+  work,
+  signals = process,
+  setExitCode = (code) => {
+    process.exitCode = code;
+  },
+) {
+  let interrupted = false;
+  /** @type {unknown} */
+  let primary;
+  /** @type {NodeJS.Timeout | undefined} */
+  let forceStop;
+  /** @param {number} code */
+  const stop = (code) => {
+    if (interrupted) return;
+    interrupted = true;
+    setExitCode(code);
+    context.abort();
+    for (const child of context.children) {
+      if (child.exitCode === null && child.signalCode === null) child.kill('SIGTERM');
+    }
+    forceStop = setTimeout(() => {
+      for (const child of context.children) {
+        if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+      }
+    }, 3000);
+    forceStop.unref();
+  };
+  const interrupt = () => stop(130);
+  const terminate = () => stop(143);
+  signals.on('SIGINT', interrupt);
+  signals.on('SIGTERM', terminate);
+  try {
+    context.signal.throwIfAborted();
+    const result = await work(context);
+    context.signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    primary = error;
+    throw error;
+  } finally {
+    try {
+      await context.cleanup();
+    } catch (error) {
+      if (primary)
+        throw new AggregateError([primary, error], 'Fixture work failed and cleanup failed', { cause: primary });
+      throw error;
+    } finally {
+      if (forceStop) clearTimeout(forceStop);
+      signals.removeListener('SIGINT', interrupt);
+      signals.removeListener('SIGTERM', terminate);
+    }
+  }
+}
+
+/** @template T @param {Tier} tier @param {(context: Awaited<ReturnType<typeof createEnvironment>>) => Promise<T>} work @returns {Promise<T>} */
+async function withEnvironment(tier, work) {
+  return runWithContext(await createEnvironment(tier), work);
+}
+
+/** @param {Tier} tier */
+async function createEnvironment(tier) {
+  const subnetPolicy = networkPolicy();
+  const suffix = randomBytes(10).toString('hex');
+  const runId = `m0-${suffix}`;
+  const nonce = randomBytes(32).toString('hex');
+  const networkName = `${runId}-network`;
+  const tempDir = mkdtempSync(path.join(os.tmpdir(), `${runId}-`));
+  const proofPath = path.join(tempDir, 'ownership.json');
+  const configPath = path.join(tempDir, 'config.test.json');
+  /** @type {Record<string, OwnedContainer>} */
+  const containers = {};
+  /** @type {import('node:child_process').ChildProcess[]} */
+  const children = [];
+  let networkId = '';
+  let networkRequested = false;
+  const startupController = new AbortController();
+  /** @param {number} code */
+  const stopStartup = (code) => {
+    process.exitCode = code;
+    startupController.abort(new Error('Interrupted disposable infrastructure startup'));
+  };
+  const interruptStartup = () => stopStartup(130);
+  const terminateStartup = () => stopStartup(143);
+  process.once('SIGINT', interruptStartup);
+  process.once('SIGTERM', terminateStartup);
+  function finishStartup() {
+    process.removeListener('SIGINT', interruptStartup);
+    process.removeListener('SIGTERM', terminateStartup);
+  }
+  /** Mutations finish before cleanup so an interrupted CLI cannot create late orphan resources.
+   * @param {string[]} args @param {number} [timeout]
+   */
+  async function startupDocker(args, timeout = 30_000) {
+    startupController.signal.throwIfAborted();
+    const result = await docker(args, timeout, args[0] === 'pull' ? startupController.signal : undefined);
+    startupController.signal.throwIfAborted();
+    return result;
+  }
+  const labels = [
+    '--label',
+    `${OWNER_LABEL}=${OWNER}`,
+    '--label',
+    `${RUN_LABEL}=${runId}`,
+    '--label',
+    `${NONCE_LABEL}=${nonceHash(nonce)}`,
+  ];
+  /** @type {NodeJS.ProcessEnv} */
+  const previous = {};
+  const environmentKeys = [
+    'NODE_ENV',
+    'CONFIG_FILE',
+    'TEST_DATABASE_URL',
+    'TEST_PROOF_FILE',
+    'TEST_RUN_ID',
+    'TEST_REDIS_URL',
+  ];
+  for (const key of environmentKeys) previous[key] = process.env[key];
+  let environmentChanged = false;
+  /** @type {Promise<void> | undefined} */
+  let cleanupPromise;
+  /** @type {string[]} */
+  const secrets = [];
+
+  function cleanup() {
+    cleanupPromise ??= performCleanup().catch((error) => {
+      cleanupPromise = undefined;
+      throw error;
+    });
+    return cleanupPromise;
+  }
+
+  /** @param {string} role @param {string} image @param {string[]} args @param {number[]} ports @param {string[]} [command] */
+  async function addContainer(role, image, args, ports, command = []) {
+    startupController.signal.throwIfAborted();
+    if (!/^[a-z][a-z0-9-]*$/.test(role) || containers[role]) throw new Error('Invalid or duplicate fixture role');
+    const resource = { id: '', name: `${runId}-${role}`, ports: /** @type {Record<string, number>} */ ({}) };
+    containers[role] = resource;
+    try {
+      await startupDocker(['image', 'inspect', image], 15_000);
+    } catch {
+      console.log(`[${runId}] pulling ${image}`);
+      await startupDocker(['pull', image], 180_000);
+    }
+    resource.id = await startupDocker(
+      [
+        'run',
+        '--detach',
+        '--name',
+        resource.name,
+        '--network',
+        networkName,
+        '--network-alias',
+        role,
+        ...labels,
+        '--label',
+        `${ROLE_LABEL}=${role}`,
+        ...ports.flatMap((port) => ['--publish', `127.0.0.1::${port}`]),
+        ...args,
+        image,
+        ...command,
+      ],
+      30_000,
+    );
+    const inspected = /** @type {Array<{NetworkSettings: {Ports: Record<string, Array<{HostPort: string}>>}}> } */ (
+      JSON.parse(await startupDocker(['inspect', '--type', 'container', resource.id]))
+    );
+    for (const port of ports)
+      resource.ports[String(port)] = Number(inspected[0].NetworkSettings.Ports[`${port}/tcp`][0].HostPort);
+    console.log(`[${runId}] started ${role} (${resource.name})`);
+    return resource;
+  }
+
+  async function performCleanup() {
+    finishStartup();
+    /** @type {string[]} */
+    const failures = [];
+    for (const child of children.reverse()) {
+      try {
+        await stopChild(child);
+      } catch (error) {
+        failures.push(error instanceof Error ? error.message : String(error));
+      }
+    }
+    for (const resource of Object.values(containers).reverse()) {
+      try {
+        const inspected = /** @type {Array<{Id: string, Config: {Labels: Record<string,string>}}> } */ (
+          JSON.parse(await docker(['inspect', '--type', 'container', resource.id || resource.name]))
+        );
+        const owned = inspected[0];
+        if (
+          !owned ||
+          owned.Config.Labels[OWNER_LABEL] !== OWNER ||
+          owned.Config.Labels[RUN_LABEL] !== runId ||
+          owned.Config.Labels[NONCE_LABEL] !== nonceHash(nonce)
+        ) {
+          throw new Error(`Refusing to remove unowned resource ${resource.name}`);
+        }
+        await docker(['rm', '--force', owned.Id], 20_000);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/No such (?:container|object)/i.test(message)) failures.push(message);
+      }
+    }
+    if (networkRequested) {
+      try {
+        const inspected =
+          /** @type {Array<{Id: string, Labels: Record<string,string>, Containers: Record<string,unknown>}>} */ (
+            JSON.parse(await docker(['network', 'inspect', networkId || networkName]))
+          );
+        const owned = inspected[0];
+        if (
+          (networkId && owned.Id !== networkId) ||
+          owned.Labels[OWNER_LABEL] !== OWNER ||
+          owned.Labels[RUN_LABEL] !== runId ||
+          owned.Labels[NONCE_LABEL] !== nonceHash(nonce) ||
+          Object.keys(owned.Containers).length
+        ) {
+          throw new Error('Refusing to remove a network without matching ownership or with attached resources');
+        }
+        await docker(['network', 'rm', owned.Id], 20_000);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/(?:No such network|network .* not found)/i.test(message)) failures.push(message);
+      }
+    }
+    if (environmentChanged)
+      for (const key of environmentKeys) {
+        if (previous[key] === undefined) delete process.env[key];
+        else process.env[key] = previous[key];
+      }
+    const resolvedTemp = path.resolve(tempDir);
+    if (
+      path.dirname(resolvedTemp) === path.resolve(os.tmpdir()) &&
+      path.basename(resolvedTemp).startsWith(`${runId}-`)
+    ) {
+      rmSync(resolvedTemp, { recursive: true, force: true });
+    } else failures.push('Refusing to remove an unexpected temporary directory');
+    if (failures.length) throw new Error(`Owned cleanup failed: ${failures.join('; ')}`);
+    console.log(`[${runId}] cleaned only this run's containers and network`);
+  }
+
+  try {
+    await startupDocker(['version', '--format', '{{.Server.Version}}'], 15_000);
+    networkId = await allocateNetwork(
+      async (subnet) => {
+        networkRequested = true;
+        return startupDocker(['network', 'create', ...labels, ...(subnet ? ['--subnet', subnet] : []), networkName]);
+      },
+      subnetPolicy,
+      (message) => console.warn(`[${runId}] ${message}`),
+    );
+    const database = `m0_${suffix}`;
+    const user = `m0_${suffix.slice(0, 12)}`;
+    const password = randomBytes(24).toString('hex');
+    secrets.push(password);
+    const postgres = await addContainer(
+      'postgres',
+      images.postgres,
+      [
+        '--tmpfs',
+        '/var/lib/postgresql/data:rw',
+        '--env',
+        `POSTGRES_DB=${database}`,
+        '--env',
+        `POSTGRES_USER=${user}`,
+        '--env',
+        `POSTGRES_PASSWORD=${password}`,
+      ],
+      [5432],
+    );
+    const redisPassword = randomBytes(24).toString('hex');
+    secrets.push(redisPassword);
+    const redisContainer = await addContainer(
+      'redis',
+      images.redis,
+      ['--tmpfs', '/data:rw'],
+      [6379],
+      ['redis-server', '--save', '', '--appendonly', 'no', '--requirepass', redisPassword],
+    );
+    const dsn = { host: '127.0.0.1', port: postgres.ports['5432'], user, password, database };
+    await waitFor((signal) => postgresReady(dsn, signal), 'disposable PostgreSQL', 60_000, startupController.signal);
+    /** @type {import('./ownership.cjs').OwnershipProof} */
+    let proof;
+    proof = await withDeadline(
+      (signal) =>
+        withPostgres(dsn, signal, async (markerClient) => {
+          const identity = await markerClient.query('SELECT system_identifier::text FROM pg_control_system()');
+          /** @type {import('./ownership.cjs').OwnershipProof} */
+          const createdProof = {
+            version: 1,
+            runId,
+            nonce,
+            containerId: postgres.id,
+            systemIdentifier: String(identity.rows[0].system_identifier),
+            host: dsn.host,
+            port: dsn.port,
+            user,
+            database,
+          };
+          await markerClient.query('CREATE SCHEMA codex_test_provenance');
+          await markerClient.query(
+            'CREATE TABLE codex_test_provenance.owner (run_id text PRIMARY KEY, nonce text NOT NULL, container_id text NOT NULL, system_identifier text NOT NULL)',
+          );
+          await markerClient.query('INSERT INTO codex_test_provenance.owner VALUES ($1,$2,$3,$4)', [
+            runId,
+            nonce,
+            postgres.id,
+            createdProof.systemIdentifier,
+          ]);
+          return createdProof;
+        }),
+      'PostgreSQL ownership marker',
+      15000,
+      startupController.signal,
+    );
+    writeFileSync(proofPath, JSON.stringify(proof), { mode: 0o600 });
+    if (tier !== 'integration') {
+      await addContainer(
+        'minio',
+        images.minio,
+        ['--tmpfs', '/data:rw', '--env', `MINIO_ROOT_USER=m0${suffix}`, '--env', `MINIO_ROOT_PASSWORD=${password}`],
+        [9000],
+        ['server', '/data'],
+      );
+      await addContainer(
+        'mailpit',
+        images.mailpit,
+        ['--env', 'MP_SMTP_AUTH_ACCEPT_ANY=1', '--env', 'MP_SMTP_AUTH_ALLOW_INSECURE=1'],
+        [1025, 8025],
+      );
+    }
+    const authPort = tier === 'integration' ? 0 : Number(await freePort());
+    const config = configuration(tier, runId, dsn, containers, authPort);
+    config.redis.password = redisPassword;
+    config.s3.accessKey = `m0${suffix}`;
+    config.s3.secretKey = password;
+    writeFileSync(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
+    const env = {
+      ...process.env,
+      NODE_ENV: 'test',
+      CONFIG_FILE: configPath,
+      TEST_PROOF_FILE: proofPath,
+      TEST_RUN_ID: runId,
+      TEST_DATABASE_URL: `postgresql://${user}:${password}@127.0.0.1:${dsn.port}/${database}`,
+      TEST_REDIS_URL: `redis://:${redisPassword}@127.0.0.1:${redisContainer.ports['6379']}/2`,
+    };
+    for (const key of environmentKeys) process.env[key] = env[key];
+    environmentChanged = true;
+    await withDeadline(
+      (signal) => withPostgres(dsn, signal, (client) => assertOwnedDatabase(client, dsn, proofPath)),
+      'PostgreSQL ownership verification',
+      45000,
+      startupController.signal,
+    );
+    await waitFor(
+      (signal) => redisReady(env.TEST_REDIS_URL, `${runId}:owner`, nonce, signal),
+      'disposable Redis',
+      60_000,
+      startupController.signal,
+    );
+    if (tier !== 'integration') {
+      await waitFor(
+        (signal) => httpReady(`${config.s3.endpoint}/minio/health/ready`, signal),
+        'disposable MinIO',
+        60_000,
+        startupController.signal,
+      );
+      const s3 = new S3Client({
+        endpoint: config.s3.endpoint,
+        region: config.s3.region,
+        forcePathStyle: true,
+        credentials: { accessKeyId: config.s3.accessKey, secretAccessKey: config.s3.secretKey },
+        requestHandler: { connectionTimeout: 3000, requestTimeout: 5000 },
+        maxAttempts: 1,
+      });
+      try {
+        await withDeadline(
+          async (signal) => {
+            await s3.send(new CreateBucketCommand({ Bucket: config.s3.bucket }), { abortSignal: signal });
+            await s3.send(
+              new PutBucketVersioningCommand({
+                Bucket: config.s3.bucket,
+                VersioningConfiguration: { Status: 'Enabled' },
+              }),
+              { abortSignal: signal },
+            );
+          },
+          'MinIO bucket initialization',
+          15000,
+          startupController.signal,
+        );
+      } finally {
+        s3.destroy();
+      }
+      await waitFor(
+        async (signal) => {
+          await httpReady(`http://127.0.0.1:${containers.mailpit.ports['8025']}/readyz`, signal);
+          await tcpReady(config.mailer.port, signal);
+        },
+        'disposable Mailpit',
+        60_000,
+        startupController.signal,
+      );
+    }
+    startupController.signal.throwIfAborted();
+    finishStartup();
+    return {
+      runId,
+      nonce,
+      networkName,
+      networkId,
+      tempDir,
+      proofPath,
+      configPath,
+      dsn,
+      env,
+      config,
+      containers,
+      addContainer,
+      cleanup,
+      children,
+      docker: startupDocker,
+      signal: startupController.signal,
+      abort: () => startupController.abort(new Error('Interrupted disposable infrastructure work')),
+    };
+  } catch (error) {
+    try {
+      await cleanup();
+    } catch (cleanupError) {
+      console.error(cleanupError instanceof Error ? cleanupError.message : cleanupError);
+    }
+    /** Retain sanitized causes without leaking Docker run credentials.
+     * @param {unknown} failure @param {number} [depth] @returns {Error} */
+    function sanitized(failure, depth = 0) {
+      let message = failure instanceof Error ? failure.message : String(failure);
+      for (const secret of secrets) message = message.split(secret).join('[redacted]');
+      return new Error(message, {
+        cause: depth < 4 && failure instanceof Error && failure.cause ? sanitized(failure.cause, depth + 1) : undefined,
+      });
+    }
+    throw sanitized(error);
+  }
+}
+
+module.exports = { withEnvironment, createEnvironment, runWithContext, runNode, waitFor, tcpReady, ROOT };

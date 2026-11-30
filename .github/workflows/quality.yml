@@ -1,0 +1,125 @@
+name: Quality gates
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quality-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  quality:
+    name: Node baseline / ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Activate the integrity-pinned package manager
+        run: |
+          corepack enable
+          corepack install
+      # setup-node requires pnpm to exist before it can locate its package store.
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - name: Frozen install including approved native build scripts
+        run: pnpm install --frozen-lockfile
+      - name: Typecheck applications, libraries, tests and tools
+        run: pnpm typecheck
+      - name: Lint without fixes
+        run: pnpm lint
+      - name: Check formatting without writes
+        run: pnpm format:check
+      - name: Build both applications and verify packaged assets
+        run: pnpm build:all
+      - name: Infrastructure ownership, native modules and coverage policy tests
+        run: pnpm test:infrastructure
+      - name: Unit tests
+        run: pnpm test:unit --runInBand
+      - name: Component coverage regression gate
+        run: pnpm test:coverage
+      - name: Verify tracked files were not changed by checks
+        if: always()
+        run: git diff HEAD --exit-code
+      - name: Preserve coverage diagnostics
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: coverage-${{ matrix.os }}
+          path: coverage/
+          if-no-files-found: ignore
+          retention-days: 7
+
+  infrastructure:
+    name: Disposable infrastructure / ${{ matrix.tier }}
+    needs: quality
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        tier: [integration, e2e, docker]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          package-manager-cache: false
+      - name: Activate the integrity-pinned package manager
+        run: |
+          corepack enable
+          corepack install
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+          cache: pnpm
+          cache-dependency-path: pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Check Docker availability
+        run: |
+          docker version
+          docker compose version
+      - name: Build compiled entrypoints and assets
+        if: matrix.tier != 'integration'
+        run: pnpm build:all
+      - name: Run the isolated test tier
+        run: pnpm test:${{ matrix.tier }}
+      - name: Runtime-secret artifact regression
+        if: matrix.tier == 'docker'
+        run: pnpm test:diagnostics:runtime
+      - name: Validate and stage safe infrastructure diagnostics
+        id: safe_diagnostics
+        if: always()
+        run: node test/infrastructure/diagnostics.cjs prepare
+      - name: Preserve validated infrastructure diagnostics
+        if: ${{ always() && steps.safe_diagnostics.outcome == 'success' && steps.safe_diagnostics.outputs.ready == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: infrastructure-${{ matrix.tier }}-${{ github.run_attempt }}
+          path: ${{ steps.safe_diagnostics.outputs.directory }}
+          include-hidden-files: false
+          if-no-files-found: ignore
+          retention-days: 7
+      - name: Verify tracked files were not changed by checks
+        if: always()
+        run: git diff HEAD --exit-code

@@ -64,10 +64,10 @@ export class AuthUserRepositoryDrizzle extends AuthUserRepository {
       .innerJoin(userRoleTable, eq(userTable.roleId, userRoleTable.id))
       .where(where)
       .limit(1);
-    return row ? this.toAuthUser(row.user as UserRow, row.role) : null;
+    return row ? this.toAuthUser(row.user, row.role) : null;
   }
 
-  async findById(id: IdType, _options?: AuthUserFindOptions): Promise<AuthUser | null> {
+  async findById(id: IdType): Promise<AuthUser | null> {
     const [row] = await this.db
       .select({ user: userTable, role: userRoleTable })
       .from(userTable)

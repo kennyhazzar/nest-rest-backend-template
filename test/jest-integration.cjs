@@ -1,4 +1,3 @@
-/* eslint-disable */
 const { pathsToModuleNameMapper } = require('ts-jest');
 const { compilerOptions } = require('../tsconfig.json');
 
@@ -8,14 +7,12 @@ module.exports = {
   testTimeout: 60000,
   verbose: true,
   rootDir: '../',
+  roots: ['<rootDir>/test/integration'],
   moduleFileExtensions: ['ts', 'tsx', 'js', 'jsx', 'json'],
   moduleNameMapper: pathsToModuleNameMapper(compilerOptions.paths, { prefix: '<rootDir>/' }),
   transform: {
-    '^.+\.[tj]sx?$': ['ts-jest', { diagnostics: false }],
+    '^.+\\.[tj]sx?$': ['ts-jest', { tsconfig: 'tsconfig.test.json' }],
   },
-  testMatch: ['<rootDir>/test/integration/**/*.spec.ts'],
-  testPathIgnorePatterns: [
-    '<rootDir>/node_modules/',
-    '<rootDir>/dist/',
-  ],
+  testRegex: '[/\\\\]test[/\\\\]integration[/\\\\].*\\.spec\\.ts$',
+  testPathIgnorePatterns: ['/node_modules/', '/dist/'],
 };

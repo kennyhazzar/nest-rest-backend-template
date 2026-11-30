@@ -24,4 +24,7 @@ async function bootstrap() {
   await app.listen();
   logger.log(`Auth-service gRPC listening on ${host}:${port}`);
 }
-bootstrap();
+bootstrap().catch((error: unknown) => {
+  new Logger('AuthServiceBootstrap').error(error);
+  process.exit(1);
+});

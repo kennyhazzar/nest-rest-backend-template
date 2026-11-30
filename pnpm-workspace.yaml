@@ -1,3 +1,6 @@
+# Quality gates must fail on stale dependencies instead of installing implicitly.
+verifyDepsBeforeRun: error
+
 overrides:
   '@elastic/elasticsearch': '>=9.1.1'
   '@fastify/cors': '>=11.1.0'

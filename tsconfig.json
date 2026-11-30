@@ -11,12 +11,12 @@
     "experimentalDecorators": true,
     "allowSyntheticDefaultImports": true,
     "target": "ES2024",
+    "types": ["node", "jest"],
     "allowJs": true,
     "checkJs": true,
     "sourceMap": true,
     "strict": true,
     "outDir": "./dist",
-    "baseUrl": "./",
     "incremental": true,
     "skipLibCheck": true,
     "strictNullChecks": true,
@@ -25,21 +25,11 @@
     "strictBindCallApply": false,
     "noFallthroughCasesInSwitch": false,
     "paths": {
-      "@/*": [
-        "./apps/backend/src/*"
-      ],
-      "@/unit/*": [
-        "./test/unit/*"
-      ],
-      "@libs/*": [
-        "./libs/*"
-      ]
+      "@/*": ["./apps/backend/src/*"],
+      "@/unit/*": ["./test/unit/*"],
+      "@libs/*": ["./libs/*"]
     }
   },
-  "exclude": [
-    "eslint.config.mjs",
-    "node_modules",
-    "dist",
-    "coverage"
-  ]
+  "include": ["apps/**/*", "libs/**/*", "test/**/*", "scripts/**/*", "*.ts", "*.cts", "*.mts", "*.cjs", "*.mjs"],
+  "exclude": ["eslint.config.mjs", "node_modules", "dist", "coverage", ".tmp"]
 }

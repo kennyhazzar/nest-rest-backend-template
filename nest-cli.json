@@ -9,14 +9,6 @@
     "tsConfigPath": "apps/backend/tsconfig.app.json",
     "assets": [
       {
-        "include": "assets/**/*",
-        "outDir": "dist/apps/backend/apps/backend/src",
-        "watchAssets": true,
-        "watchOptions": {
-          "ignored": "**/*.ts"
-        }
-      },
-      {
         "include": "i18n/**/*.json",
         "outDir": "dist/apps/backend/apps/backend/src",
         "watchAssets": true
@@ -27,8 +19,8 @@
         "watchAssets": true
       },
       {
-        "include": "proto/**/*.proto",
-        "outDir": "dist/apps/backend/apps/backend/src",
+        "include": "../../../libs/contracts/auth/*.proto",
+        "outDir": "dist/apps/backend/libs/contracts/auth",
         "watchAssets": true
       }
     ]
@@ -42,7 +34,14 @@
       "entryFile": "main",
       "sourceRoot": "apps/auth-service/src",
       "compilerOptions": {
-        "tsConfigPath": "apps/auth-service/tsconfig.app.json"
+        "tsConfigPath": "apps/auth-service/tsconfig.app.json",
+        "assets": [
+          {
+            "include": "../../../libs/contracts/auth/*.proto",
+            "outDir": "dist/apps/auth-service/libs/contracts/auth",
+            "watchAssets": true
+          }
+        ]
       }
     },
     "backend": {

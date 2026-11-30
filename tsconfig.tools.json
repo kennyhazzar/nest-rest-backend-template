@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "module": "Node16",
+    "declaration": false,
+    "noEmit": true,
+    "incremental": false,
+    "types": ["node"]
+  },
+  "include": ["apps/backend/scripts/**/*", "scripts/**/*", "test/**/*.cjs", "*.ts", "*.cts", "*.mts", "*.cjs", "*.mjs"],
+  "exclude": ["node_modules", "dist", "coverage", ".tmp"]
+}

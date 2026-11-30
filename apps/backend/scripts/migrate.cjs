@@ -18,10 +18,15 @@ const client = new Client({
   ssl: database.ssl ? { rejectUnauthorized: false } : false,
 });
 
+/** @param {string} sql */
 const splitStatements = (sql) =>
-  sql.split('--> statement-breakpoint').map((statement) => statement.trim()).filter(Boolean);
+  sql
+    .split('--> statement-breakpoint')
+    .map((statement) => statement.trim())
+    .filter(Boolean);
 
 async function main() {
+  /** @type {{ entries: Array<{ tag: string, when: number }> }} */
   const journal = JSON.parse(readFileSync(journalPath, 'utf8'));
   await client.connect();
   await client.query('CREATE SCHEMA IF NOT EXISTS drizzle');
@@ -44,10 +49,10 @@ async function main() {
     }
     console.log(`apply ${fileName}`);
     for (const statement of splitStatements(sql)) await client.query(statement);
-    await client.query(
-      'INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1, $2)',
-      [hash, entry.when],
-    );
+    await client.query('INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1, $2)', [
+      hash,
+      entry.when,
+    ]);
   }
   await client.end();
 }

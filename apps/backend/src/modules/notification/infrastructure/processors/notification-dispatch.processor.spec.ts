@@ -1,4 +1,5 @@
 import { CommandBus } from '@nestjs/cqrs';
+import { Test } from '@nestjs/testing';
 import { Job } from 'bullmq';
 
 import { NotificationType } from '@/enums/notification-type.enum';
@@ -13,9 +14,9 @@ import { NotificationDispatchProcessor } from './notification-dispatch.processor
 
 describe('NotificationDispatchProcessor', () => {
   let processor: NotificationDispatchProcessor;
-  let userRepository: jest.Mocked<UserRepository>;
+  let userRepository: jest.Mocked<Pick<UserRepository, 'findById'>>;
   let notificationRepository: jest.Mocked<NotificationRepository>;
-  let commandBus: jest.Mocked<CommandBus>;
+  let commandBus: jest.Mocked<Pick<CommandBus, 'execute'>>;
 
   const notification = new Notification({
     id: 'notification-1',
@@ -30,7 +31,7 @@ describe('NotificationDispatchProcessor', () => {
     metadata: { entityId: 'entity-1' },
   });
 
-  beforeEach(() => {
+  beforeEach(async () => {
     userRepository = {
       findById: jest.fn(),
     };
@@ -53,7 +54,15 @@ describe('NotificationDispatchProcessor', () => {
       execute: jest.fn(),
     };
 
-    processor = new NotificationDispatchProcessor(userRepository, notificationRepository, commandBus);
+    const module = await Test.createTestingModule({
+      providers: [
+        NotificationDispatchProcessor,
+        { provide: UserRepository, useValue: userRepository },
+        { provide: NotificationRepository, useValue: notificationRepository },
+        { provide: CommandBus, useValue: commandBus },
+      ],
+    }).compile();
+    processor = module.get(NotificationDispatchProcessor);
   });
 
   afterEach(() => {
