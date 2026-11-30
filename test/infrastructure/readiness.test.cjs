@@ -5,7 +5,7 @@ const { once, getEventListeners } = require('node:events');
 const net = require('node:net');
 const http = require('node:http');
 const path = require('node:path');
-const { waitFor, tcpReady, redisReady, postgresReady, httpReady, httpJson } = require('./readiness.cjs');
+const { withDeadline, waitFor, tcpReady, redisReady, postgresReady, httpReady, httpJson } = require('./readiness.cjs');
 const { runNode } = require('./processes.cjs');
 
 /** @param {import('node:test').TestContext} t @param {net.Server} [server] */
@@ -189,7 +189,7 @@ test('HTTP errors retain their status and TCP success releases its socket', { ti
     }),
   );
   await assert.rejects(
-    waitFor((signal) => httpReady('http://127.0.0.1:' + port, signal), 'HTTP unavailable', 100),
+    withDeadline((signal) => httpReady('http://127.0.0.1:' + port, signal), 'HTTP unavailable', 5000),
     /503/,
   );
   const accepted = once(server, 'connection');
