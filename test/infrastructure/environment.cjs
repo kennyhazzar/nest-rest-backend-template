@@ -34,7 +34,6 @@ const images = {
   // Same locally verified images as the project stack, pinned for repeatable fixtures.
   postgres: 'postgres:17-alpine@sha256:18cfe3ef5e6815560c98237d6216d1e5119702fb0f3894c8785dd58b8bbe5d73',
   redis: 'redis:8-alpine@sha256:becdda6c7f4b3fb42e42fd7f120bbf5c54c4caaaf16f26da24e4563d2c1f0576',
-  minio: 'minio/minio@sha256:14cea493d9a34af32f524e538b8346cf79f3321eff8e708c1e2960462bd8936e',
   mailpit: 'axllent/mailpit@sha256:c96991d9bef73594c246d89ca81411d4e916f03e76a7d2d72fa2ab5dd3c9ce24',
 };
 
@@ -194,6 +193,8 @@ async function createEnvironment(tier) {
   const configPath = path.join(tempDir, 'config.test.json');
   /** @type {Record<string, OwnedContainer>} */
   const containers = {};
+  const minioImage = `nest-m0-minio:${runId}`;
+  let minioBuildRequested = false;
   /** @type {import('node:child_process').ChildProcess[]} */
   const children = [];
   let networkId = '';
@@ -326,6 +327,26 @@ async function createEnvironment(tier) {
         if (!/No such (?:container|object)/i.test(message)) failures.push(message);
       }
     }
+    if (minioBuildRequested) {
+      try {
+        const inspected = /** @type {Array<{Config: {Labels: Record<string,string>}}> } */ (
+          JSON.parse(await docker(['image', 'inspect', minioImage]))
+        );
+        const owned = inspected[0];
+        if (
+          !owned ||
+          owned.Config.Labels[OWNER_LABEL] !== OWNER ||
+          owned.Config.Labels[RUN_LABEL] !== runId ||
+          owned.Config.Labels[NONCE_LABEL] !== nonceHash(nonce)
+        ) {
+          throw new Error('Refusing to remove a MinIO image without matching ownership');
+        }
+        await docker(['image', 'rm', minioImage], 20_000);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        if (!/No such image/i.test(message)) failures.push(message);
+      }
+    }
     if (networkRequested) {
       try {
         const inspected =
@@ -361,7 +382,7 @@ async function createEnvironment(tier) {
       rmSync(resolvedTemp, { recursive: true, force: true });
     } else failures.push('Refusing to remove an unexpected temporary directory');
     if (failures.length) throw new Error(`Owned cleanup failed: ${failures.join('; ')}`);
-    console.log(`[${runId}] cleaned only this run's containers and network`);
+    console.log(`[${runId}] cleaned only this run's containers, images and network`);
   }
 
   try {
@@ -440,9 +461,13 @@ async function createEnvironment(tier) {
     );
     writeFileSync(proofPath, JSON.stringify(proof), { mode: 0o600 });
     if (tier !== 'integration') {
+      // Build the same verified release used by Compose, with this run's ownership.
+      minioBuildRequested = true;
+      console.log(`[${runId}] building MinIO from checksum-pinned official release assets`);
+      await startupDocker(['build', ...labels, '--tag', minioImage, path.join(ROOT, 'docker/minio')], 300_000);
       await addContainer(
         'minio',
-        images.minio,
+        minioImage,
         ['--tmpfs', '/data:rw', '--env', `MINIO_ROOT_USER=m0${suffix}`, '--env', `MINIO_ROOT_PASSWORD=${password}`],
         [9000],
         ['server', '/data'],

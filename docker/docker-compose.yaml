@@ -56,7 +56,7 @@ services:
     networks: [backend]
 
   minio:
-    image: minio/minio:latest
+    build: ./minio
     restart: unless-stopped
     command: server /data --console-address ":9001"
     environment:
@@ -75,7 +75,7 @@ services:
     networks: [backend]
 
   minio-init:
-    image: minio/mc:latest
+    build: ./minio
     depends_on:
       minio:
         condition: service_healthy
