@@ -1,13 +1,10 @@
 import { Command } from '@nestjs/cqrs';
-import { FastifyReply, FastifyRequest } from 'fastify';
+import type { AuthRequestMetadata, LoginInput, LoginResult } from '../auth.contracts';
 
-import { AuthResponseDto, LoginBody } from '../../presentation/dtos';
-
-export class UserLoginCommand extends Command<AuthResponseDto> {
+export class UserLoginCommand extends Command<LoginResult> {
   constructor(
-    public readonly payload: LoginBody,
-    public readonly request: FastifyRequest,
-    public readonly reply: FastifyReply,
+    public readonly payload: LoginInput,
+    public readonly metadata: AuthRequestMetadata,
   ) {
     super();
   }

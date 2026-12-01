@@ -17,7 +17,8 @@ export class AuthResponseDto {
   refreshToken?: string;
 
   @ApiPropertyOptional({
-    description: 'CSRF protection token. Present when CSRF is enabled and mode is not COOKIES_ONLY.',
+    description:
+      'Bound CSRF proof for browser cookie transport. Access and refresh tokens remain absent in COOKIES_ONLY.',
     example: 'a1b2c3d4e5f6...',
   })
   csrfToken?: string;

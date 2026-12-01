@@ -9,8 +9,12 @@ import { InjectQueue } from '@nestjs/bullmq';
 import { CommandHandler, ICommandHandler, IQueryHandler, QueryHandler } from '@nestjs/cqrs';
 import { Queue } from 'bullmq';
 import { ConfigService } from '@nestjs/config';
+import { randomBytes } from 'node:crypto';
+import { digestAuthToken } from '@libs/auth/auth-token';
+import { hashCaptchaSubject } from '@libs/auth/captcha-proof';
+import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 import {
-  CaptchaAssetStatus,
+  CaptchaChallengeContext,
   CaptchaChallengeStatus,
   CaptchaConfigStatus,
   CaptchaDifficulty,
@@ -136,11 +140,12 @@ export class CreateCaptchaChallengeHandler implements ICommandHandler<CreateCapt
   constructor(
     private readonly repo: CaptchaRepository,
     private readonly pool: CaptchaPoolPort,
-    private readonly hashing: CaptchaHashingPort,
     private readonly configService: ConfigService,
   ) {}
 
   async execute({ input }: CreateCaptchaChallengeCommand) {
+    if (input.context === CaptchaChallengeContext.LOGIN && (!input.subject || input.subject.length > 100))
+      throw new UnprocessableEntityException('captcha.subject.required');
     const templateCode = input.templateCode ?? DEFAULT_TEMPLATE_CODE;
     const template = await this.repo.findTemplateByCode(templateCode);
     if (!template || template.status !== CaptchaTemplateStatus.ACTIVE) {
@@ -164,7 +169,10 @@ export class CreateCaptchaChallengeHandler implements ICommandHandler<CreateCapt
     const challenge = await this.repo.createChallenge({
       assetId: asset.id,
       context: input.context,
-      subjectHash: input.subject ? this.hashing.hashLookup(input.subject) : null,
+      subjectHash: hashCaptchaSubject(
+        resolveAuthConfiguration((key) => this.configService.get<unknown>(key)).captchaHashPepper,
+        input.subject ?? '',
+      ),
       riskScore: input.riskScore ?? 0,
       expiresAt: new Date(Date.now() + ttl * 1000),
     });
@@ -187,47 +195,36 @@ export class VerifyCaptchaChallengeHandler implements ICommandHandler<VerifyCapt
   ) {}
 
   async execute({ challengeId, answer, meta }: VerifyCaptchaChallengeCommand) {
-    const challenge = await this.repo.findChallengeById(challengeId);
-    if (!challenge) throw new NotFoundException('captcha.challenge.notFound');
-    if (challenge.status !== CaptchaChallengeStatus.PENDING) throw new ConflictException('captcha.challenge.closed');
-    if (challenge.expiresAt.getTime() <= Date.now()) {
-      await this.repo.completeChallenge(challenge.id, CaptchaChallengeStatus.EXPIRED);
-      throw new GoneException('captcha.challenge.expired');
-    }
-
     const maxAttempts = this.configService.get<number>('captcha.maxAttemptsPerChallenge', 2);
-    if (challenge.attemptsCount >= maxAttempts) throw new ConflictException('captcha.challenge.tooManyAttempts');
-
-    const asset = await this.repo.findAssetById(challenge.assetId);
-    if (!asset || asset.status !== CaptchaAssetStatus.RESERVED)
-      throw new ConflictException('captcha.asset.notReserved');
-
     const normalized = this.normalizer.normalize(answer);
-    const success = this.hashing.compareAnswer(normalized, asset.answerNormalizedHash);
-    await this.repo.incrementChallengeAttempts(challenge.id);
-    await this.repo.createAttempt({
-      challengeId: challenge.id,
+    const proof = randomBytes(32).toString('base64url');
+    const result = await this.repo.verifyChallengeAttempt({
+      challengeId,
       answerHash: this.hashing.hashAnswer(normalized),
-      isSuccess: success,
-      solveTimeMs: Date.now() - challenge.createdAt.getTime(),
       ipHash: meta.ip ? this.hashing.hashLookup(meta.ip) : null,
       userAgentHash: meta.userAgent ? this.hashing.hashLookup(meta.userAgent) : null,
+      maxAttempts,
+      proofDigest: digestAuthToken(proof),
+      proofExpiresAt: new Date(Date.now() + this.configService.get<number>('captcha.proofTtlSeconds', 180) * 1000),
     });
-
-    if (success) {
-      await this.repo.completeChallenge(challenge.id, CaptchaChallengeStatus.PASSED);
-      await this.repo.markAssetUsed(asset.id);
-      return { success: true, attemptsLeft: 0 };
+    switch (result.status) {
+      case 'not-found':
+        throw new NotFoundException('captcha.challenge.notFound');
+      case 'closed':
+        throw new ConflictException('captcha.challenge.closed');
+      case 'expired':
+        throw new GoneException('captcha.challenge.expired');
+      case 'too-many-attempts':
+        throw new ConflictException('captcha.challenge.tooManyAttempts');
+      case 'asset-unavailable':
+        throw new ConflictException('captcha.asset.notReserved');
+      case 'verified':
+        return {
+          success: result.success,
+          attemptsLeft: result.attemptsLeft,
+          proof: result.success ? proof : undefined,
+        };
     }
-
-    const attemptsAfter = challenge.attemptsCount + 1;
-    const attemptsLeft = Math.max(0, maxAttempts - attemptsAfter);
-    if (attemptsLeft === 0) {
-      await this.repo.completeChallenge(challenge.id, CaptchaChallengeStatus.FAILED);
-      await this.repo.markAssetUsed(asset.id);
-    }
-
-    return { success: false, attemptsLeft };
   }
 }
 

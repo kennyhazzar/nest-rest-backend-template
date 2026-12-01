@@ -6,7 +6,7 @@ export class MagicLinkToken {
   constructor(
     public readonly id: string,
     public readonly email: string,
-    public readonly token: string,
+    public readonly tokenDigest: string,
     public readonly expiresAt: Date,
     public readonly isUsed: boolean,
     public readonly fingerprint: string,
@@ -19,14 +19,14 @@ export class MagicLinkToken {
    */
   static create(payload: {
     email: string;
-    token: string;
+    tokenDigest: string;
     expiresAt: Date;
     fingerprint: string;
     userAgent: string;
   }): Omit<MagicLinkToken, 'id' | 'createdAt'> {
     return {
       email: payload.email,
-      token: payload.token,
+      tokenDigest: payload.tokenDigest,
       expiresAt: payload.expiresAt,
       isUsed: false,
       fingerprint: payload.fingerprint,
@@ -62,7 +62,7 @@ export class MagicLinkToken {
     return new MagicLinkToken(
       this.id,
       this.email,
-      this.token,
+      this.tokenDigest,
       this.expiresAt,
       true,
       this.fingerprint,

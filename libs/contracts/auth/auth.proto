@@ -14,6 +14,7 @@ service AuthService {
   rpc ForgotPassword(ForgotPasswordRequest) returns (ForgotPasswordResponse);
   rpc ResetPassword(ResetPasswordRequest) returns (ResetPasswordResponse);
   rpc ChangePassword(ChangePasswordRequest) returns (ChangePasswordResponse);
+  rpc LogoutAll(LogoutAllRequest) returns (LogoutAllResponse);
 }
 
 message LoginRequest {
@@ -21,6 +22,7 @@ message LoginRequest {
   string password = 2;
   string requestIp = 3;
   string userAgent = 4;
+  string captchaProof = 5;
 }
 
 // failureReason (when !success): USER_NOT_FOUND | NOT_VERIFIED | BLOCKED | ACCOUNT_LOCKED | INVALID_CREDENTIALS
@@ -87,6 +89,16 @@ message ChangePasswordRequest {
   string userId = 1;
   string currentPassword = 2;
   string newPassword = 3;
+  string accessToken = 4;
+}
+
+message LogoutAllRequest {
+  string accessToken = 1;
+  string userId = 2;
+}
+
+message LogoutAllResponse {
+  bool success = 1;
 }
 
 // failureReason (when !success): WEAK_PASSWORD | USER_NOT_FOUND | PASSWORD_NOT_CONFIGURED | CURRENT_PASSWORD_INVALID

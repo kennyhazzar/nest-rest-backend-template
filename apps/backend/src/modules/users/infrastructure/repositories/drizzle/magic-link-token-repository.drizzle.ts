@@ -1,6 +1,7 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { eq, lt } from 'drizzle-orm';
+import { digestAuthToken } from '@libs/auth/auth-token';
 
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
 import * as schema from '@/common/drizzle/schema';
@@ -14,7 +15,7 @@ function rowToDomain(row: MagicLinkTokenRow): MagicLinkToken {
   return new MagicLinkToken(
     row.id,
     row.email,
-    row.token,
+    row.tokenDigest,
     row.expiresAt,
     row.isUsed ?? false,
     row.fingerprint,
@@ -37,7 +38,7 @@ export class MagicLinkTokenRepositoryDrizzle extends MagicLinkTokenRepository {
       .insert(magicLinkTokenTable)
       .values({
         email: data.email,
-        token: data.token,
+        tokenDigest: data.tokenDigest,
         expiresAt: data.expiresAt,
         isUsed: data.isUsed,
         fingerprint: data.fingerprint,
@@ -49,7 +50,11 @@ export class MagicLinkTokenRepositoryDrizzle extends MagicLinkTokenRepository {
   }
 
   async findByToken(token: string): Promise<MagicLinkToken | null> {
-    const rows = await this.db.select().from(magicLinkTokenTable).where(eq(magicLinkTokenTable.token, token)).limit(1);
+    const rows = await this.db
+      .select()
+      .from(magicLinkTokenTable)
+      .where(eq(magicLinkTokenTable.tokenDigest, digestAuthToken(token)))
+      .limit(1);
 
     return rows[0] ? rowToDomain(rows[0]) : null;
   }

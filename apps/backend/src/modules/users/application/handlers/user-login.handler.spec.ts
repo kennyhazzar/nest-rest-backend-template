@@ -2,7 +2,6 @@ import { ForbiddenException, UnauthorizedException } from '@nestjs/common';
 import { EventBus } from '@nestjs/cqrs';
 import { ConfigService } from '@nestjs/config';
 import { Test, TestingModule } from '@nestjs/testing';
-import { FastifyReply, FastifyRequest } from 'fastify';
 
 import { LoginFailureReason, LoginResponse } from '@libs/contracts/auth';
 import { RoleType } from '@/enums/role-type.enum';
@@ -16,9 +15,6 @@ describe('LoginUserHandler', () => {
   let handler: LoginUserHandler;
   let userRepository: jest.Mocked<UserRepository>;
   let authGateway: jest.Mocked<AuthGatewayPort>;
-
-  const request = { ip: '127.0.0.1', headers: {} } as FastifyRequest;
-  const reply = { setCookie: jest.fn(), clearCookie: jest.fn() } as unknown as FastifyReply;
 
   beforeEach(async () => {
     const module: TestingModule = await Test.createTestingModule({
@@ -54,7 +50,10 @@ describe('LoginUserHandler', () => {
 
   function login(): Promise<unknown> {
     return handler.execute(
-      new UserLoginCommand({ email: 'admin@example.com', password: 'WrongPassword123!' }, request, reply),
+      new UserLoginCommand(
+        { email: 'admin@example.com', password: 'WrongPassword123!' },
+        { requestIp: '127.0.0.1', userAgent: '' },
+      ),
     );
   }
 
@@ -115,7 +114,7 @@ describe('LoginUserHandler', () => {
     await expect(login()).rejects.toMatchObject({ message: 'user.auth.invalidCredentials' });
   });
 
-  it('returns the mapped user and tokens on success, and sets auth cookies', async () => {
+  it('returns domain profile and tokens while HTTP owns their presentation', async () => {
     authGateway.login.mockResolvedValue({
       success: true,
       accessToken: 'access-token',
@@ -130,12 +129,26 @@ describe('LoginUserHandler', () => {
     userRepository.findById.mockResolvedValue(makeUser());
 
     await expect(login()).resolves.toMatchObject({
-      accessToken: 'access-token',
-      refreshToken: 'refresh-token',
+      tokens: { accessToken: 'access-token', refreshToken: 'refresh-token' },
       user: expect.objectContaining({ id: 'user-1' }),
     });
 
-    expect(reply.setCookie).toHaveBeenCalled();
+    expect(authGateway.login).toHaveBeenCalledWith(
+      expect.objectContaining({ requestIp: '127.0.0.1', captchaProof: '' }),
+    );
+  });
+
+  it('passes the actual CAPTCHA proof and surfaces authoritative proof rejection', async () => {
+    mockLoginResult({ failureReason: LoginFailureReason.CAPTCHA_REQUIRED, requiresCaptcha: true });
+    await expect(
+      handler.execute(
+        new UserLoginCommand(
+          { email: 'admin@example.com', password: 'WrongPassword123!', captchaProof: 'synthetic-proof' },
+          { requestIp: '127.0.0.1', userAgent: '' },
+        ),
+      ),
+    ).rejects.toMatchObject({ response: expect.objectContaining({ requiresCaptcha: true }) });
+    expect(authGateway.login).toHaveBeenCalledWith(expect.objectContaining({ captchaProof: 'synthetic-proof' }));
   });
 });
 

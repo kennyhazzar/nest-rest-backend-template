@@ -1,5 +1,5 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsInt, IsObject, IsOptional, IsString, Max, Min, MinLength } from 'class-validator';
+import { IsEnum, IsInt, IsObject, IsOptional, IsString, Max, Min, MinLength, MaxLength } from 'class-validator';
 import {
   CaptchaChallengeContext,
   CaptchaDifficulty,
@@ -95,9 +95,10 @@ export class CreateCaptchaChallengeBody {
   @IsString()
   templateCode?: string;
 
-  @ApiPropertyOptional({ description: 'Opaque subject key supplied by AbuseProtectionContext' })
+  @ApiPropertyOptional({ description: 'Exact case-sensitive account email for LOGIN challenges' })
   @IsOptional()
   @IsString()
+  @MaxLength(100)
   subject?: string;
 }
 
@@ -105,6 +106,7 @@ export class VerifyCaptchaChallengeBody {
   @ApiProperty({ example: 'A7K9PQ' })
   @IsString()
   @MinLength(1)
+  @MaxLength(256)
   answer!: string;
 }
 
@@ -120,6 +122,8 @@ export class CaptchaChallengeDto {
 }
 
 export class CaptchaVerifyDto {
+  @ApiPropertyOptional({ description: 'One-time purpose/account-bound proof, returned only on success' })
+  proof?: string;
   @ApiProperty()
   success!: boolean;
 

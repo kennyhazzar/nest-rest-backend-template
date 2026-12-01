@@ -8,6 +8,7 @@ import { Logger } from 'nestjs-pino';
 
 import { configureBackendApplication, createBackendAdapter } from './bootstrap';
 import { I18nService } from './i18n';
+import { createAuthTestConfiguration } from '../../../test/fixtures/auth.configuration';
 
 class BootstrapInput {
   @IsString()
@@ -39,8 +40,8 @@ describe('Shared backend HTTP configuration', () => {
 
   beforeAll(async () => {
     const config = new ConfigService({
+      ...createAuthTestConfiguration(),
       host: { environment: 'production', origin: 'https://client.example' },
-      jwt: { access: { token: 'bootstrap-test-cookie-secret' } },
       settings: { language: 'en' },
       swagger: { enabled: false },
     });

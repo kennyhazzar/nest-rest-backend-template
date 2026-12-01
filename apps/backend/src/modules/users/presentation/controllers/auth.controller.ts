@@ -15,6 +15,10 @@ import { Throttle } from '@nestjs/throttler';
 
 import { JwtAuthGuard } from '@/guards/jwt-auth.guard';
 import { CurrentUserId } from '@/decorators/current-user-id.decorator';
+import { ClearAuthCookiesOnFailure } from '@/decorators/clear-auth-cookies-on-failure.decorator';
+import { HttpAuthService } from '../../infrastructure/adapters/http-auth.service';
+import { UserMapper } from '../mappers';
+import { LogoutAllCommand } from '../../application/commands/logout-all.command';
 import {
   AuthResponseDto,
   AccessTokenResponseDto,
@@ -45,7 +49,14 @@ export class AuthController {
   constructor(
     private readonly commandBus: CommandBus,
     private readonly queryBus: QueryBus,
+    private readonly httpAuth: HttpAuthService,
   ) {}
+
+  @Get('csrf')
+  @ApiOperation({ summary: 'Bootstrap a bound browser CSRF proof before login or after access expiry' })
+  csrf(@Req() req: FastifyRequest, @Res({ passthrough: true }) reply: FastifyReply): { csrfToken: string } {
+    return this.httpAuth.bootstrap(req, reply);
+  }
 
   @Get('me')
   @UseGuards(JwtAuthGuard)
@@ -75,7 +86,11 @@ export class AuthController {
     @Req() req: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AuthResponseDto> {
-    return this.commandBus.execute(new UserLoginCommand(input, req, reply));
+    const transport = this.httpAuth.loginTransport(req);
+    const result = await this.commandBus.execute(
+      new UserLoginCommand(input, { requestIp: req.ip ?? '', userAgent: req.headers['user-agent'] ?? '' }),
+    );
+    return { ...this.httpAuth.presentTokens(reply, result.tokens, transport), user: UserMapper.toDto(result.user) };
   }
 
   @Post('refresh')
@@ -88,13 +103,21 @@ export class AuthController {
     @Req() req: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<AccessTokenResponseDto> {
-    const refreshToken = req.cookies?.refreshToken || input?.refreshToken;
+    const { token: refreshToken, transport } = this.httpAuth.refreshCredential(req, input);
 
     if (!refreshToken) {
       throw new UnauthorizedException('user.auth.logout.tokenNotProvided');
     }
 
-    return this.commandBus.execute(new RefreshTokensCommand(refreshToken, req, reply));
+    try {
+      const tokens = await this.commandBus.execute(
+        new RefreshTokensCommand(refreshToken, { requestIp: req.ip ?? '', userAgent: req.headers['user-agent'] ?? '' }),
+      );
+      return this.httpAuth.presentTokens(reply, tokens, transport);
+    } catch (error) {
+      if (transport === 'cookie') this.httpAuth.clear(reply);
+      throw error;
+    }
   }
 
   @Post('logout')
@@ -106,13 +129,32 @@ export class AuthController {
     @Req() req: FastifyRequest,
     @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<LogoutResponseDto> {
-    const refreshToken = req.cookies?.refreshToken || input?.refreshToken;
-
-    if (!refreshToken) {
-      return { success: false, message: 'user.auth.logout.tokenNotProvided' };
+    const clearCookies = this.httpAuth.logoutUsesCookies(req, input);
+    try {
+      const { token: refreshToken } = this.httpAuth.refreshCredential(req, input);
+      if (!refreshToken) return { success: false, message: 'user.auth.logout.tokenNotProvided' };
+      return await this.commandBus.execute(new UserLogoutCommand(refreshToken));
+    } finally {
+      if (clearCookies) this.httpAuth.clear(reply);
     }
+  }
 
-    return this.commandBus.execute(new UserLogoutCommand(refreshToken, reply));
+  @Post('logout-all')
+  @UseGuards(JwtAuthGuard)
+  @ClearAuthCookiesOnFailure()
+  @ApiOperation({ summary: 'Revoke all sessions for the authenticated account' })
+  async logoutAll(
+    @CurrentUserId() userId: IdType,
+    @Req() req: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ): Promise<SuccessResponseDto> {
+    try {
+      const token = this.httpAuth.accessToken(req);
+      if (!token) throw new UnauthorizedException('user.auth.invalidJwtPayload');
+      return await this.commandBus.execute(new LogoutAllCommand(userId, token));
+    } finally {
+      this.httpAuth.clear(reply);
+    }
   }
 
   @Post('forgot-password')
@@ -128,12 +170,20 @@ export class AuthController {
   @ApiOperation({ summary: 'Reset password using token from email' })
   @ApiOkResponse({ type: SuccessResponseDto })
   @ApiBadRequestResponse({ description: 'Token expired, already used, or password too weak.' })
-  async resetPassword(@Body() input: ResetPasswordBody): Promise<SuccessResponseDto> {
-    return this.commandBus.execute(new ResetPasswordCommand(input.token, input.newPassword));
+  async resetPassword(
+    @Body() input: ResetPasswordBody,
+    @Res({ passthrough: true }) reply: FastifyReply,
+  ): Promise<SuccessResponseDto> {
+    try {
+      return await this.commandBus.execute(new ResetPasswordCommand(input.token, input.newPassword));
+    } finally {
+      this.httpAuth.clear(reply);
+    }
   }
 
   @Post('change-password')
   @UseGuards(JwtAuthGuard)
+  @ClearAuthCookiesOnFailure()
   @ApiBearerAuth()
   @ApiOperation({ summary: 'Change password (requires current password)' })
   @ApiOkResponse({ type: SuccessResponseDto })
@@ -141,7 +191,17 @@ export class AuthController {
   async changePassword(
     @CurrentUserId() userId: IdType,
     @Body() input: ChangePasswordBody,
+    @Req() req: FastifyRequest,
+    @Res({ passthrough: true }) reply: FastifyReply,
   ): Promise<SuccessResponseDto> {
-    return this.commandBus.execute(new ChangePasswordCommand(userId, input.currentPassword, input.newPassword));
+    try {
+      const accessToken = this.httpAuth.accessToken(req);
+      if (!accessToken) throw new UnauthorizedException('user.auth.invalidJwtPayload');
+      return await this.commandBus.execute(
+        new ChangePasswordCommand(userId, input.currentPassword, input.newPassword, accessToken),
+      );
+    } finally {
+      this.httpAuth.clear(reply);
+    }
   }
 }

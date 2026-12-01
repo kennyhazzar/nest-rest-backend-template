@@ -7,6 +7,8 @@ import {
   LoginResponse,
   LogoutRequest,
   LogoutResponse,
+  LogoutAllRequest,
+  LogoutAllResponse,
   RefreshTokensRequest,
   RefreshTokensResponse,
   ResetPasswordRequest,
@@ -23,6 +25,7 @@ export abstract class AuthGatewayPort {
   abstract login(request: LoginRequest): Promise<LoginResponse>;
   abstract refreshTokens(request: RefreshTokensRequest): Promise<RefreshTokensResponse>;
   abstract logout(request: LogoutRequest): Promise<LogoutResponse>;
+  abstract logoutAll(request: LogoutAllRequest): Promise<LogoutAllResponse>;
   abstract forgotPassword(request: ForgotPasswordRequest): Promise<ForgotPasswordResponse>;
   abstract resetPassword(request: ResetPasswordRequest): Promise<ResetPasswordResponse>;
   abstract changePassword(request: ChangePasswordRequest): Promise<ChangePasswordResponse>;

@@ -2,6 +2,8 @@ import { Test } from '@nestjs/testing';
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import * as supertest from 'supertest';
 import type { Pool } from 'pg';
+import { ConfigService } from '@nestjs/config';
+import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
 import { configureBackendApplication, createBackendAdapter } from '../../apps/backend/src/bootstrap';
 import { DRIZZLE_CONNECTION } from '../../apps/backend/src/common/drizzle/drizzle.provider';
@@ -23,10 +25,15 @@ export async function getTestApp(): Promise<TestApp> {
   // Delay AppModule/config evaluation until the test infrastructure has been verified.
   const { AppModule } = await import('../../apps/backend/src/app.module');
   const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
-  const app = module.createNestApplication<NestFastifyApplication>(createBackendAdapter(), {
-    bufferLogs: false,
-    autoFlushLogs: true,
-  });
+  const configService = module.get(ConfigService);
+  const authConfiguration = resolveAuthConfiguration((key) => configService.get<unknown>(key));
+  const app = module.createNestApplication<NestFastifyApplication>(
+    createBackendAdapter(authConfiguration.trustedProxies),
+    {
+      bufferLogs: false,
+      autoFlushLogs: true,
+    },
+  );
   // The production pool has no lifecycle owner yet (M5). The disposable fixture
   // must explicitly release its own pool rather than forcing Jest to exit.
   const database = app.get<{ $client: Pool }>(DRIZZLE_CONNECTION);

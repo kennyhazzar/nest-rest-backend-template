@@ -1,99 +1,82 @@
-import { randomUUID } from 'node:crypto';
-import { Algorithm } from 'jsonwebtoken';
-import * as ms from 'ms';
-import { Injectable, Logger, UnauthorizedException } from '@nestjs/common';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { JwtService, JwtSignOptions } from '@nestjs/jwt';
-
-import { JWT_BASE_OPTIONS, JwtPayloadApp, ValidateJWT } from '@libs/auth/jwt-payload.interface';
+import { JwtService } from '@nestjs/jwt';
+import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
+import { isAuthTokenClaims } from '@libs/auth/auth-token';
+import { JwtPayloadApp, ValidateJWT } from '@libs/auth/jwt-payload.interface';
+import { AuthTokenIssuer, IssuedAuthTokens } from '../../application/ports/auth-token-issuer.port';
 
 @Injectable()
-export class TokenIssuerService {
-  private readonly logger = new Logger(TokenIssuerService.name);
-
-  private readonly accessTokenExpires: ms.StringValue;
-  private readonly refreshTokenExpires: ms.StringValue;
-  private readonly refreshSecret: string;
-  private readonly refreshJwtAlgorithm: Algorithm;
+export class TokenIssuerService extends AuthTokenIssuer {
+  private readonly config: ReturnType<typeof resolveAuthConfiguration>;
 
   constructor(
-    private readonly configService: ConfigService,
+    configService: ConfigService,
     private readonly jwtService: JwtService,
   ) {
-    this.accessTokenExpires = this.configService.getOrThrow<ms.StringValue>('jwt.access.expires');
-    this.refreshTokenExpires = this.configService.getOrThrow<ms.StringValue>('jwt.refresh.expires');
-    this.refreshSecret = this.configService.getOrThrow<string>('jwt.refresh.token');
-    this.refreshJwtAlgorithm = this.configService.getOrThrow<Algorithm>('jwt.refresh.jwtAlgorithm');
+    super();
+    this.config = resolveAuthConfiguration((key) => configService.get<unknown>(key));
   }
 
-  async generateAccessToken({ userId, roleId, roleType, language, tokenVersion }: ValidateJWT): Promise<string> {
-    if (!Number.isInteger(tokenVersion)) {
-      throw new UnauthorizedException('user.auth.invalidJwtPayload');
-    }
+  sessionDeadline(now: Date): Date {
+    return new Date((Math.floor(now.getTime() / 1000) + this.config.refresh.durationSeconds) * 1000);
+  }
 
-    const opts: JwtSignOptions = {
-      ...JWT_BASE_OPTIONS(userId),
-      subject: String(userId),
-      expiresIn: this.accessTokenExpires,
+  issueTokens(credentials: ValidateJWT, absoluteDeadline: Date, now: Date): IssuedAuthTokens {
+    const issuedAt = Math.floor(now.getTime() / 1000);
+    const deadline = Math.floor(absoluteDeadline.getTime() / 1000);
+    const refreshExpiry = Math.min(issuedAt + this.config.refresh.durationSeconds, deadline);
+    const accessExpiry = Math.min(issuedAt + this.config.access.durationSeconds, deadline);
+    if (accessExpiry <= issuedAt || refreshExpiry <= issuedAt) throw new Error('AUTH_SESSION_EXPIRED');
+    const claims = {
+      sub: String(credentials.userId),
+      rid: String(credentials.roleId),
+      rty: credentials.roleType,
+      lng: credentials.language,
+      tv: credentials.tokenVersion,
+      sid: credentials.sessionId,
+      iat: issuedAt,
     };
-
-    return this.jwtService.signAsync({ rid: roleId, rty: roleType, lng: language, tv: tokenVersion }, opts);
-  }
-
-  /**
-   * Signs a refresh JWT. Does NOT persist it — the caller (handler) is responsible for
-   * writing the `refresh` row via RefreshTokenRepository, since that's a domain/persistence
-   * concern, not a token-signing one.
-   */
-  async generateRefreshToken({ userId, roleId, roleType, language, tokenVersion }: ValidateJWT): Promise<{
-    token: string;
-    expiresAt: Date;
-  }> {
-    if (!Number.isInteger(tokenVersion)) {
-      throw new UnauthorizedException('user.auth.invalidJwtPayload');
+    const access = { ...claims, typ: 'access' as const, exp: accessExpiry };
+    const refresh = { ...claims, typ: 'refresh' as const, jti: randomUUID(), exp: refreshExpiry };
+    if (!isAuthTokenClaims(access, 'access') || !isAuthTokenClaims(refresh, 'refresh')) {
+      throw new Error('AUTH_INVALID_ISSUANCE_CLAIMS');
     }
-
-    const opts: JwtSignOptions = {
-      ...JWT_BASE_OPTIONS(userId),
-      secret: this.refreshSecret,
-      algorithm: this.refreshJwtAlgorithm,
-      jwtid: randomUUID(),
-      subject: String(userId),
-      expiresIn: this.refreshTokenExpires,
+    return {
+      accessToken: this.jwtService.sign(access, {
+        secret: this.config.access.secret,
+        algorithm: this.config.access.jwtAlgorithm,
+      }),
+      refreshToken: this.jwtService.sign(refresh, {
+        secret: this.config.refresh.secret,
+        algorithm: this.config.refresh.jwtAlgorithm,
+      }),
+      refreshExpiresAt: new Date(refreshExpiry * 1000),
     };
-    const token = await this.jwtService.signAsync(
-      { rid: roleId, rty: roleType, lng: language, tv: tokenVersion },
-      opts,
-    );
-    const expiresAt = new Date(Date.now() + ms(this.refreshTokenExpires ?? '7days'));
-
-    return { token, expiresAt };
   }
 
-  generateCsrfToken(): string {
-    return randomUUID();
+  generateRecoveryToken(): string {
+    return randomBytes(32).toString('hex');
   }
 
-  async validateRefreshToken(token: string): Promise<ValidateJWT | null> {
+  validateRefreshToken(token: string): JwtPayloadApp | null {
+    return this.validateToken(token, 'refresh');
+  }
+
+  validateAccessToken(token: string): JwtPayloadApp | null {
+    return this.validateToken(token, 'access');
+  }
+
+  private validateToken(token: string, purpose: 'access' | 'refresh'): JwtPayloadApp | null {
+    const config = this.config[purpose];
     try {
-      const {
-        sub: userId,
-        rid: roleId,
-        rty: roleType,
-        lng: language,
-        tv: tokenVersion,
-      } = await this.jwtService.verifyAsync<JwtPayloadApp>(token, {
-        secret: this.refreshSecret,
-        algorithms: [this.refreshJwtAlgorithm],
+      const payload: unknown = this.jwtService.verify(token, {
+        secret: config.secret,
+        algorithms: [config.jwtAlgorithm],
       });
-
-      if (!userId || !roleId || !roleType || !language) {
-        return null;
-      }
-
-      return { userId, roleId, roleType, language, tokenVersion };
-    } catch (error: unknown) {
-      this.logger.debug(`Refresh token validation failed: ${error instanceof Error ? error.message : String(error)}`);
+      return isAuthTokenClaims(payload, purpose) ? payload : null;
+    } catch {
       return null;
     }
   }

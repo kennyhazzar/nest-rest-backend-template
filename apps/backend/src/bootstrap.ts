@@ -9,6 +9,7 @@ import helmet, { FastifyHelmetOptions } from '@fastify/helmet';
 import fastifyStatic from '@fastify/static';
 import fastifyCookie from '@fastify/cookie';
 import fastifyMultipart from '@fastify/multipart';
+import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
 import { AllExceptionFilter } from './exceptions';
 import { LanguageInterceptor, LoggerInterceptor, TransformInterceptor } from './interceptors';
@@ -23,11 +24,9 @@ const REQUEST_ID_HEADER_RESPONSE = 'X-Request-Id';
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** The same Fastify settings are used by the server and the E2E harness. */
-export function createBackendAdapter(): FastifyAdapter {
+export function createBackendAdapter(trustedProxies: false | string[] = false): FastifyAdapter {
   return new FastifyAdapter({
-    // Trust X-Forwarded-* headers from the reverse proxy (needed for correct client IP/protocol
-    // behind Docker/nginx/etc.).
-    trustProxy: true,
+    trustProxy: trustedProxies,
     // Reuse an inbound x-request-id if the client already provided one (e.g. propagated from an
     // upstream gateway), otherwise mint a fresh UUID. Validated against REQUEST_ID_PATTERN first
     // so an attacker-controlled header can't smuggle unexpected content into logs/response headers.
@@ -54,6 +53,7 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
   const configService = app.get(ConfigService);
   const i18nService = app.get(I18nService);
   const environment = configService.getOrThrow('host.environment');
+  const authConfiguration = resolveAuthConfiguration((key) => configService.get<unknown>(key));
 
   // Cookie plugin: `secret` enables Fastify's signed-cookie support, used for the CSRF cookie.
   await app.register(fastifyCookie, {
@@ -77,10 +77,7 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
 
   // CORS origin allowlist: the configured host origin, plus the local Vite dev server outside
   // production so the frontend can be developed against this backend without extra config.
-  const origin: string[] = [configService.getOrThrow('host.origin')];
-  if (environment !== 'production') {
-    origin.push('http://localhost:5173'); // Vite dev server
-  }
+  const origin = authConfiguration.trustedOrigins;
 
   const corsEnabled = configService.get<boolean>('cors.enabled', true);
   if (corsEnabled) {
@@ -94,6 +91,7 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
         'Accept',
         'X-Requested-With',
         'X-CSRF-Token',
+        'X-Auth-Transport',
         REQUEST_ID_HEADER_RESPONSE,
       ]),
       exposedHeaders: [REQUEST_ID_HEADER_RESPONSE],
@@ -136,7 +134,7 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
       )
       .setVersion('1.0')
       .addBearerAuth()
-      .addCookieAuth('accessToken')
+      .addCookieAuth(authConfiguration.cookies.accessToken.name)
       .addTag('auth', 'Authentication — login, logout, token refresh, magic links')
       .addTag('users', 'User accounts and roles management')
       .addTag('files', 'S3-compatible file storage')

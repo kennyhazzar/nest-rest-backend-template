@@ -1,6 +1,5 @@
 import { Injectable, Logger } from '@nestjs/common';
 
-import { PoliciesService } from '@/modules/users/infrastructure/services/policies.service';
 import { UserSeedService } from './user-seed.service';
 import { NotificationTemplateSeedService } from './notification-template-seed.service';
 
@@ -11,7 +10,6 @@ export class MigrationService {
   constructor(
     private readonly userSeedService: UserSeedService,
     private readonly notificationTemplateSeedService: NotificationTemplateSeedService,
-    private readonly policiesService: PoliciesService,
   ) {}
 
   async migrateAndSeed() {
@@ -19,7 +17,6 @@ export class MigrationService {
 
     // Seed users and roles
     await this.userSeedService.seedIfEmpty();
-    await this.policiesService.refreshAllAbilities();
 
     // Seed notification templates
     await this.seedNotificationTemplates();

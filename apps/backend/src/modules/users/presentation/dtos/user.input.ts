@@ -33,6 +33,12 @@ export class LoginBody {
   @IsString()
   @IsNotEmpty()
   password!: string;
+
+  @ApiPropertyOptional({ description: 'One-time LOGIN CAPTCHA proof bound to this exact account email' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(256)
+  captchaProof?: string;
 }
 
 export class CreateUserBody {

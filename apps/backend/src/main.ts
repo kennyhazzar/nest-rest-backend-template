@@ -5,12 +5,20 @@ import { Logger } from 'nestjs-pino';
 
 import { AppModule } from './app.module';
 import { configureBackendApplication, createBackendAdapter } from './bootstrap';
+import { loadConfiguration } from '@libs/common/configuration';
+import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
 void (async () => {
-  const app = await NestFactory.create<NestFastifyApplication>(AppModule, createBackendAdapter(), {
-    bufferLogs: false,
-    autoFlushLogs: true,
-  });
+  const initialConfig = new ConfigService(loadConfiguration());
+  const authConfiguration = resolveAuthConfiguration((key) => initialConfig.get<unknown>(key));
+  const app = await NestFactory.create<NestFastifyApplication>(
+    AppModule,
+    createBackendAdapter(authConfiguration.trustedProxies),
+    {
+      bufferLogs: false,
+      autoFlushLogs: true,
+    },
+  );
   await configureBackendApplication(app);
 
   const configService = app.get(ConfigService);

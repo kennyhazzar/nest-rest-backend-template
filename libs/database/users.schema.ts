@@ -10,7 +10,11 @@ import {
   uniqueIndex,
   pgEnum,
   jsonb,
+  check,
+  foreignKey,
+  unique,
 } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
 
 // Enums
 export const roleTypeEnum = pgEnum('RoleType', ['admin', 'manager', 'user', 'public']);
@@ -113,7 +117,27 @@ export const rolePermission = pgTable(
   ],
 );
 
-// refresh table
+export const authSession = pgTable(
+  'auth_session',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    userId: uuid('userId')
+      .notNull()
+      .references(() => user.id, { onDelete: 'cascade' }),
+    tokenVersion: integer('tokenVersion').notNull(),
+    createdAt: timestamp('createdAt', { withTimezone: true }).defaultNow().notNull(),
+    expiresAt: timestamp('expiresAt', { withTimezone: true }).notNull(),
+    revokedAt: timestamp('revokedAt', { withTimezone: true }),
+  },
+  (table) => [
+    unique('UQ_auth_session_id_user').on(table.id, table.userId),
+    index('IDX_auth_session_user').on(table.userId),
+    check('CK_auth_session_epoch', sql`${table.tokenVersion} >= 1`),
+    check('CK_auth_session_expiry', sql`${table.expiresAt} > ${table.createdAt}`),
+  ],
+);
+
+// One live refresh generation per stable session/family.
 export const refresh = pgTable(
   'refresh',
   {
@@ -124,13 +148,25 @@ export const refresh = pgTable(
     userId: uuid('userId')
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
-    refreshToken: text('refreshToken').notNull(),
+    sessionId: uuid('sessionId').notNull(),
+    tokenDigest: text('tokenDigest').notNull(),
+    consumedAt: timestamp('consumedAt', { withTimezone: true }),
     expiresAt: timestamp('expiresAt', { withTimezone: true }).notNull(),
-    isRevoked: boolean('isRevoked').notNull(),
+    isRevoked: boolean('isRevoked').default(false).notNull(),
     fingerprint: text('fingerprint').notNull(),
     userAgent: text('userAgent').notNull(),
   },
   (table) => [
+    foreignKey({
+      name: 'FK_refresh_session_user',
+      columns: [table.sessionId, table.userId],
+      foreignColumns: [authSession.id, authSession.userId],
+    }).onDelete('cascade'),
+    uniqueIndex('UQ_refresh_digest').on(table.tokenDigest),
+    uniqueIndex('UQ_refresh_live_session')
+      .on(table.sessionId)
+      .where(sql`${table.consumedAt} IS NULL AND ${table.isRevoked} = false AND ${table.deletedAt} IS NULL`),
+    check('CK_refresh_digest', sql`${table.tokenDigest} ~ '^[0-9a-f]{64}$'`),
     index('IDX_refresh_createdAt').on(table.createdAt),
     index('IDX_refresh_updatedAt').on(table.updatedAt),
     index('IDX_refresh_deletedAt').on(table.deletedAt),
@@ -146,14 +182,18 @@ export const passwordResetToken = pgTable(
     userId: uuid('userId')
       .notNull()
       .references(() => user.id, { onDelete: 'cascade' }),
-    token: text('token').notNull().unique(),
+    tokenDigest: text('tokenDigest').notNull().unique(),
+    tokenVersion: integer('tokenVersion').notNull(),
+    revokedAt: timestamp('revokedAt', { withTimezone: true }),
     expiresAt: timestamp('expiresAt', { withTimezone: true }).notNull(),
     isUsed: boolean('isUsed').default(false).notNull(),
   },
   (table) => [
     index('IDX_prt_userId').on(table.userId),
     index('IDX_prt_expiresAt').on(table.expiresAt),
-    uniqueIndex('IDX_prt_token').on(table.token),
+    uniqueIndex('IDX_prt_token').on(table.tokenDigest),
+    check('CK_prt_digest', sql`${table.tokenDigest} ~ '^[0-9a-f]{64}$'`),
+    check('CK_prt_epoch', sql`${table.tokenVersion} >= 1`),
   ],
 );
 
@@ -166,7 +206,7 @@ export const magicLinkToken = pgTable(
     updatedAt: timestamp('updatedAt', { withTimezone: true }).defaultNow().notNull(),
     deletedAt: timestamp('deletedAt', { withTimezone: true }),
     email: varchar('email', { length: 255 }).notNull(),
-    token: text('token').notNull().unique(),
+    tokenDigest: text('tokenDigest').notNull().unique(),
     expiresAt: timestamp('expiresAt', { withTimezone: true }).notNull(),
     isUsed: boolean('isUsed').default(false),
     fingerprint: text('fingerprint').notNull(),
@@ -175,7 +215,8 @@ export const magicLinkToken = pgTable(
   (table) => [
     index('IDX_magic_link_token_email').on(table.email),
     index('IDX_magic_link_token_expires').on(table.expiresAt),
-    uniqueIndex('IDX_magic_link_token_token').on(table.token),
+    uniqueIndex('IDX_magic_link_token_token').on(table.tokenDigest),
+    check('CK_magic_digest', sql`${table.tokenDigest} ~ '^[0-9a-f]{64}$'`),
     index('IDX_magic_link_token_createdAt').on(table.createdAt),
     index('IDX_magic_link_token_updatedAt').on(table.updatedAt),
     index('IDX_magic_link_token_deletedAt').on(table.deletedAt),

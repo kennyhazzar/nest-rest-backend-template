@@ -1,10 +1,9 @@
 import { ConfigService } from '@nestjs/config';
 import { HmacCaptchaHashingService } from './captcha-hashing.service';
+import { createAuthTestConfiguration } from '../../../../../../../test/fixtures/auth.configuration';
 
 describe('HmacCaptchaHashingService', () => {
-  const service = new HmacCaptchaHashingService({
-    get: (key: string) => (key === 'captcha.hashPepper' ? 'test-pepper' : undefined),
-  } as ConfigService);
+  const service = new HmacCaptchaHashingService(new ConfigService(createAuthTestConfiguration()));
 
   it('hashes answers deterministically without exposing plaintext', () => {
     const hash = service.hashAnswer('abc123');

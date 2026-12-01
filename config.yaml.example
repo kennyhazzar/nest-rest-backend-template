@@ -16,6 +16,7 @@ host:
   port: 3000
   origin: http://localhost:3000
   environment: development
+  trustedProxies: false # Set only an explicit trusted IP/CIDR list behind an ingress
 
 swagger:
   enabled: true
@@ -44,11 +45,11 @@ redis:
   password: ${REDIS_PASSWORD:-}
 
 jwt:
-  algorithmJwt: HS256
   algorithm: SHA512
   access:
     token: ${JWT_ACCESS_TOKEN:?JWT_ACCESS_TOKEN is required}
     expires: 15min
+    jwtAlgorithm: HS256
   refresh:
     token: ${JWT_REFRESH_TOKEN:?JWT_REFRESH_TOKEN is required}
     expires: 7days
@@ -61,6 +62,7 @@ security:
 grpc:
   authService:
     port: 50051
+    sharedSecret: ${AUTH_RPC_SECRET:?AUTH_RPC_SECRET must be a random secret of at least 32 bytes}
     url: localhost:50051
 
 # Authentication configuration
@@ -70,12 +72,11 @@ auth:
   # - COOKIES_ONLY: tokens only in httpOnly cookies (maximum security, web only)
   # - RESPONSE_ONLY: tokens only in response body (for mobile apps, current behavior)
   mode: HYBRID
+  trustedOrigins: [http://localhost:3000, http://localhost:5173]
 
   csrf:
-    # Enable CSRF protection (double-submit cookie pattern)
+    # Bound CSRF: GET /api/v1/auth/csrf before browser login; send X-CSRF-Token
     # Recommended: true for web applications
-    # Note: GraphiQL requests are automatically exempted in non-production environments
-    # even when CSRF is enabled, so you can test mutations locally without CSRF tokens
     enabled: true
 
   cookies:
@@ -84,22 +85,21 @@ auth:
       httpOnly: true # Prevent JavaScript access (XSS protection)
       secure: false # Set to true in production (HTTPS only)
       sameSite: lax # CSRF protection: strict | lax | none
-      maxAge: 900000 # 15 minutes (900000ms) - matches JWT expires
+      maxAgeSeconds: 900 # Integer seconds; also capped by JWT exp
 
     refreshToken:
       name: refreshToken
       httpOnly: true # Prevent JavaScript access (XSS protection)
       secure: false # Set to true in production (HTTPS only)
       sameSite: lax # CSRF protection: strict | lax | none
-      maxAge: 604800000 # 7 days (604800000ms)
+      maxAgeSeconds: 604800 # Integer seconds; also capped by JWT exp
 
     csrf:
       name: csrf-token
       httpOnly: false # Must be readable by JavaScript for CSRF header
       secure: false # Set to true in production (HTTPS only)
       sameSite: lax # CSRF protection: strict | lax | none
-      maxAge: 604800000 # 7 days (604800000ms)
-
+      maxAgeSeconds: 604800 # Integer seconds; also capped by JWT exp
 
 # Required mail provider. Local Mailpit uses no SMTP credentials.
 # For a real relay, set paired user/pass from required environment substitutions.
@@ -134,3 +134,10 @@ mailer:
 #   compression: true
 #   maxChunkSize: 8192
 #   enabled: false
+
+# Required independent HMAC key for CAPTCHA answers and exact account subject binding.
+captcha:
+  hashPepper: ${CAPTCHA_HASH_PEPPER:?CAPTCHA_HASH_PEPPER must be a random secret of at least 32 bytes}
+  challengeTtlSeconds: 180
+  proofTtlSeconds: 180
+  maxAttemptsPerChallenge: 2

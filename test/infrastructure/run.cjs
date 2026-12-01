@@ -3,6 +3,7 @@ const { spawn } = require('node:child_process');
 const path = require('node:path');
 const { withEnvironment, runNode, waitFor, tcpReady, ROOT } = require('./environment.cjs');
 const { runOwnedMigrations } = require('./migrations.cjs');
+const { verifyAuthMigrationUpgrade } = require('./auth-migration.cjs');
 const { withRequiredChild } = require('./processes.cjs');
 const { writeFailure } = require('./diagnostics.cjs');
 
@@ -15,6 +16,7 @@ async function main() {
   /** @type {import('./diagnostics.cjs').Operation} */
   let operation = 'startup';
   try {
+    if (tier === 'integration') await verifyAuthMigrationUpgrade();
     await withEnvironment(tier, async (context) => {
       diagnosticContext = context;
       operation = 'migrations';

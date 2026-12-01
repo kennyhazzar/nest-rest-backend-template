@@ -7,13 +7,7 @@ import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import * as schema from '@libs/database/users.schema';
 import { DRIZZLE_CONNECTION } from '../../../../drizzle.provider';
 import { mail, mailTemplate } from './mail-producer.schema';
-
-export interface QueueMailPayload {
-  to: string;
-  subject: string;
-  template: string;
-  context: Record<string, unknown>;
-}
+import { AuthMailPort, QueueMailPayload } from '../../application/ports/auth-mail.port';
 
 /**
  * Minimal mirror of mail module's SendMailHandler (apps/backend), reusing the same
@@ -21,14 +15,16 @@ export interface QueueMailPayload {
  * stays centralized in apps/backend's MailProcessor, this just enqueues the job.
  */
 @Injectable()
-export class MailProducerService {
+export class MailProducerService extends AuthMailPort {
   private readonly logger = new Logger(MailProducerService.name);
 
   constructor(
     @Inject(DRIZZLE_CONNECTION)
     private readonly db: NodePgDatabase<typeof schema>,
     @InjectQueue('mail') private readonly mailQueue: Queue,
-  ) {}
+  ) {
+    super();
+  }
 
   async queueMail(payload: QueueMailPayload): Promise<void> {
     const [template] = await this.db

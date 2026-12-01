@@ -13,3 +13,4 @@ export const AUTH_GRPC_CLIENT = 'AUTH_GRPC_CLIENT';
 export function resolveAuthProtoPath(): string {
   return join(__dirname, 'auth.proto');
 }
+export const AUTH_RPC_METADATA_KEY = 'x-auth-service-key';

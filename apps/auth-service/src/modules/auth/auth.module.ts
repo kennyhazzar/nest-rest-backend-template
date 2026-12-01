@@ -1,18 +1,13 @@
 import { Module } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
 import { JwtModule } from '@nestjs/jwt';
 import { CqrsModule } from '@nestjs/cqrs';
 import { BullModule } from '@nestjs/bullmq';
-import { Algorithm } from 'jsonwebtoken';
-
 import { PasswordService } from '@libs/auth/password.service';
 import { PasswordServiceAdapter } from '@libs/auth/password-service.adapter';
-import { AuthUserRepository } from './domain/repositories/auth-user.repository';
-import { RefreshTokenRepository } from './domain/repositories/refresh-token.repository';
-import { PasswordResetTokenRepository } from './domain/repositories/password-reset-token.repository';
-import { AuthUserRepositoryDrizzle } from './infrastructure/repositories/drizzle/auth-user-repository.drizzle';
-import { RefreshTokenRepositoryDrizzle } from './infrastructure/repositories/drizzle/refresh-token-repository.drizzle';
-import { PasswordResetTokenRepositoryDrizzle } from './infrastructure/repositories/drizzle/password-reset-token-repository.drizzle';
+import { AuthStateRepository } from './application/ports/auth-state.repository';
+import { AuthTokenIssuer } from './application/ports/auth-token-issuer.port';
+import { AuthMailPort } from './application/ports/auth-mail.port';
+import { AuthStateRepositoryDrizzle } from './infrastructure/repositories/drizzle/auth-state-repository.drizzle';
 import { TokenIssuerService } from './infrastructure/services/token-issuer.service';
 import { MailProducerService } from './infrastructure/services/mail-producer.service';
 import { AuthGrpcController } from './presentation/auth.grpc.controller';
@@ -23,41 +18,26 @@ import {
   ForgotPasswordHandler,
   ResetPasswordHandler,
   ChangePasswordHandler,
+  LogoutAllHandler,
 } from './application/handlers';
 
-const CommandHandlers = [
-  LoginHandler,
-  RefreshTokensHandler,
-  LogoutHandler,
-  ForgotPasswordHandler,
-  ResetPasswordHandler,
-  ChangePasswordHandler,
-];
-
 @Module({
-  imports: [
-    CqrsModule,
-    BullModule.registerQueue({ name: 'mail' }),
-    JwtModule.registerAsync({
-      useFactory: (configService: ConfigService) => ({
-        secret: configService.getOrThrow('jwt.access.token'),
-        signOptions: {
-          algorithm: configService.get<Algorithm>('jwt.access.jwtAlgorithm', 'HS256'),
-          expiresIn: configService.get('jwt.access.expires'),
-        },
-      }),
-      inject: [ConfigService],
-    }),
-  ],
+  imports: [CqrsModule, BullModule.registerQueue({ name: 'mail' }), JwtModule.register({})],
   controllers: [AuthGrpcController],
   providers: [
-    ...CommandHandlers,
-    TokenIssuerService,
-    MailProducerService,
+    LoginHandler,
+    RefreshTokensHandler,
+    LogoutHandler,
+    ForgotPasswordHandler,
+    ResetPasswordHandler,
+    ChangePasswordHandler,
+    LogoutAllHandler,
     { provide: PasswordService, useClass: PasswordServiceAdapter },
-    { provide: AuthUserRepository, useClass: AuthUserRepositoryDrizzle },
-    { provide: RefreshTokenRepository, useClass: RefreshTokenRepositoryDrizzle },
-    { provide: PasswordResetTokenRepository, useClass: PasswordResetTokenRepositoryDrizzle },
+    { provide: AuthStateRepository, useClass: AuthStateRepositoryDrizzle },
+    TokenIssuerService,
+    { provide: AuthTokenIssuer, useExisting: TokenIssuerService },
+    MailProducerService,
+    { provide: AuthMailPort, useExisting: MailProducerService },
   ],
 })
 export class AuthModule {}

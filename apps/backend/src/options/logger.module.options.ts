@@ -6,6 +6,7 @@ import type pino from 'pino';
 import type { LevelWithSilent } from 'pino';
 import { Params as NestPinoParams } from 'nestjs-pino';
 import type { GelfOptions } from '@/utils/pino-gelf.mts';
+import { summarizeHttpLogRequest } from '@/common/http-log-summary';
 
 export const LoggerModuleOptions = async (configService: ConfigService): Promise<NestPinoParams> => {
   const targets: pino.TransportTargetOptions[] = [];
@@ -20,9 +21,14 @@ export const LoggerModuleOptions = async (configService: ConfigService): Promise
     'req.headers["proxy-authorization"]',
     'req.headers["set-cookie"]',
     'req.headers["x-csrf-token"]',
+    'req.headers["x-auth-service-key"]',
+    'req.headers.referer',
+    'req.query.token',
     'res.headers.set-cookie',
     'res.headers["set-cookie"]',
     'req.body.password',
+    'req.body.captchaProof',
+    'req.body.answer',
     'req.body.currentPassword',
     'req.body.newPassword',
     'req.body.refreshToken',
@@ -109,6 +115,7 @@ export const LoggerModuleOptions = async (configService: ConfigService): Promise
       level: 'trace',
       transport: { targets },
       autoLogging: false,
+      serializers: { req: summarizeHttpLogRequest },
       redact: {
         paths: redactPaths,
         remove: true,

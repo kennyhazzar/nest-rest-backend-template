@@ -55,6 +55,20 @@ export interface CreateCaptchaAttemptData {
   userAgentHash: string | null;
 }
 
+export interface VerifyCaptchaAttemptData {
+  challengeId: string;
+  answerHash: string;
+  ipHash: string | null;
+  userAgentHash: string | null;
+  maxAttempts: number;
+  proofDigest: string;
+  proofExpiresAt: Date;
+}
+
+export type VerifyCaptchaAttemptResult =
+  | { status: 'not-found' | 'closed' | 'expired' | 'too-many-attempts' | 'asset-unavailable' }
+  | { status: 'verified'; success: boolean; attemptsLeft: number };
+
 export abstract class CaptchaRepository {
   abstract createTemplate(data: CreateCaptchaTemplateData): Promise<CaptchaTemplate>;
   abstract listTemplates(): Promise<CaptchaTemplate[]>;
@@ -78,6 +92,7 @@ export abstract class CaptchaRepository {
   abstract completeChallenge(id: string, status: CaptchaChallengeStatus): Promise<CaptchaChallenge>;
   abstract incrementChallengeAttempts(id: string): Promise<void>;
   abstract createAttempt(data: CreateCaptchaAttemptData): Promise<CaptchaAttempt>;
+  abstract verifyChallengeAttempt(data: VerifyCaptchaAttemptData): Promise<VerifyCaptchaAttemptResult>;
 
   abstract countAssetsByStatus(): Promise<Array<{ status: string; difficulty: string; count: number }>>;
   abstract countChallenges(): Promise<{ total: number; passed: number; failed: number; pending: number }>;

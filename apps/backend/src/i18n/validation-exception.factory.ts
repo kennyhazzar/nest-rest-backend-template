@@ -44,7 +44,11 @@ function flattenValidationErrors(errors: ValidationError[], parentPath?: string)
       message: resolveValidationMessageKey(constraint, rawMessage),
       args: {
         property,
-        value: error.value,
+        ...(/(?:^|\.)(?:password|currentPassword|newPassword|token|accessToken|refreshToken|csrfToken|captchaProof|proof|answer)$/i.test(
+          property,
+        )
+          ? {}
+          : { value: error.value }),
       },
     }));
 

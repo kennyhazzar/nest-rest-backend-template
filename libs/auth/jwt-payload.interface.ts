@@ -11,7 +11,11 @@ export interface JwtPayloadApp extends JwtPayload {
   rid: IdType;
   rty: RoleType; // Role type in payload
   lng: string;
-  tv?: number; // User token version snapshot
+  tv: number;
+  sid: string;
+  typ: 'access' | 'refresh';
+  exp: number;
+  iat: number;
 }
 
 export interface ValidateJWT {
@@ -19,5 +23,6 @@ export interface ValidateJWT {
   roleId: IdType;
   roleType: RoleType; // Role type in validation
   language: string;
-  tokenVersion?: number;
+  tokenVersion: number;
+  sessionId: string;
 }

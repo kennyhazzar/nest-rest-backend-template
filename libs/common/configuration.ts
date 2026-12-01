@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as yaml from 'js-yaml';
+import { validateAuthConfiguration } from '../auth/auth-configuration';
 
 type ConfigObject = Record<string, unknown>;
 
@@ -12,6 +13,13 @@ const DEFAULT_CONFIG_FILENAME = process.env.NODE_ENV === 'test' ? 'config.test.y
  * Each app just passes this into its own `ConfigModule.forRoot({ load: [loadConfiguration] })`.
  */
 export function loadConfiguration(): ConfigObject {
+  const configuration = readConfiguration();
+  validateAuthConfiguration(configuration);
+  return configuration;
+}
+
+/** YAML/env parsing is kept independently testable; application startup uses loadConfiguration. */
+export function readConfiguration(): ConfigObject {
   const configFile = process.env.CONFIG_FILE || DEFAULT_CONFIG_FILENAME;
   const resolvedPath = resolve(process.cwd(), configFile);
 

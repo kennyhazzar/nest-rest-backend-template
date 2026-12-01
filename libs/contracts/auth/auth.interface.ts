@@ -1,4 +1,5 @@
 import type { Observable } from 'rxjs';
+import type { Metadata } from '@grpc/grpc-js';
 import type {
   ChangePasswordFailureReason,
   LoginFailureReason,
@@ -9,8 +10,9 @@ import type {
 export interface LoginRequest {
   email: string;
   password: string;
-  requestIp: string;
-  userAgent: string;
+  requestIp?: string;
+  userAgent?: string;
+  captchaProof?: string;
 }
 
 export interface LoginResponse {
@@ -27,8 +29,8 @@ export interface LoginResponse {
 
 export interface RefreshTokensRequest {
   refreshToken: string;
-  requestIp: string;
-  userAgent: string;
+  requestIp?: string;
+  userAgent?: string;
 }
 
 export interface RefreshTokensResponse {
@@ -71,6 +73,16 @@ export interface ChangePasswordRequest {
   userId: string;
   currentPassword: string;
   newPassword: string;
+  accessToken: string;
+}
+
+export interface LogoutAllRequest {
+  accessToken: string;
+  userId: string;
+}
+
+export interface LogoutAllResponse {
+  success: boolean;
 }
 
 export interface ChangePasswordResponse {
@@ -83,10 +95,11 @@ export interface ChangePasswordResponse {
  * Every method returns an Observable, per @nestjs/microservices' gRPC client convention.
  */
 export interface AuthServiceGrpcClient {
-  login(request: LoginRequest): Observable<LoginResponse>;
-  refreshTokens(request: RefreshTokensRequest): Observable<RefreshTokensResponse>;
-  logout(request: LogoutRequest): Observable<LogoutResponse>;
-  forgotPassword(request: ForgotPasswordRequest): Observable<ForgotPasswordResponse>;
-  resetPassword(request: ResetPasswordRequest): Observable<ResetPasswordResponse>;
-  changePassword(request: ChangePasswordRequest): Observable<ChangePasswordResponse>;
+  login(request: LoginRequest, metadata?: Metadata): Observable<LoginResponse>;
+  refreshTokens(request: RefreshTokensRequest, metadata?: Metadata): Observable<RefreshTokensResponse>;
+  logout(request: LogoutRequest, metadata?: Metadata): Observable<LogoutResponse>;
+  forgotPassword(request: ForgotPasswordRequest, metadata?: Metadata): Observable<ForgotPasswordResponse>;
+  resetPassword(request: ResetPasswordRequest, metadata?: Metadata): Observable<ResetPasswordResponse>;
+  changePassword(request: ChangePasswordRequest, metadata?: Metadata): Observable<ChangePasswordResponse>;
+  logoutAll(request: LogoutAllRequest, metadata?: Metadata): Observable<LogoutAllResponse>;
 }

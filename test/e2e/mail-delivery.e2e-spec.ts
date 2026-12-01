@@ -129,9 +129,11 @@ describe('Independent mail subsystem with owned Mailpit (E2E)', () => {
         variables: { value: '<b>MJML fixture</b>' },
       });
       const subject = `mail-mjml-${randomUUID()}`;
-      expect(
-        await provider.send({ to: [{ address: 'mjml@example.test' }], subject, html: rendered.html }),
-      ).toMatchObject({ outcome: 'accepted' });
+      const submitted = await provider.send({ to: [{ address: 'mjml@example.test' }], subject, html: rendered.html });
+      if (submitted.outcome !== 'accepted') {
+        // Closed provider codes diagnose the fixture without printing MIME, recipients or SDK errors.
+        throw new Error(`MAIL_E2E_SUBMISSION_${submitted.outcome}_${submitted.code}`.toUpperCase());
+      }
       const mail = await received(subject);
       expect(mail.HTML.includes('<html')).toBe(true);
       expect(mail.HTML.includes('&lt;b&gt;MJML fixture&lt;/b&gt;')).toBe(true);
@@ -167,8 +169,6 @@ describe('Independent mail subsystem with owned Mailpit (E2E)', () => {
     const config = testApp.app.get(ConfigService);
     const response = await testApp.request
       .post('/api/v1/auth/forgot-password')
-      .set('Cookie', 'csrf-token=mail-e2e-csrf-fixture')
-      .set('X-CSRF-Token', 'mail-e2e-csrf-fixture')
       .send({ email: config.getOrThrow<string>('admin.email') })
       .timeout({ response: 5000, deadline: 10000 })
       .expect(201);

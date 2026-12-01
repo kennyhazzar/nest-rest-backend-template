@@ -1,28 +1,20 @@
 import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
 import { ForbiddenException, Logger, UnauthorizedException } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-
-import { setAuthCookies } from '../../infrastructure/adapters/auth-cookies.helper';
-import { AuthMode } from '@libs/auth/auth-mode.enum';
 import { RefreshTokensFailureReason } from '@libs/contracts/auth';
 import { AuthGatewayPort } from '../../domain/services/auth-gateway.port';
-import { AccessTokenResponseDto } from '../../presentation/dtos';
+import type { AuthTokenPair } from '../auth.contracts';
 import { RefreshTokensCommand } from '../commands/refresh-tokens.command';
 
 @CommandHandler(RefreshTokensCommand)
 export class RefreshTokensHandler implements ICommandHandler<RefreshTokensCommand> {
   private readonly logger = new Logger(RefreshTokensHandler.name);
 
-  constructor(
-    private readonly authGateway: AuthGatewayPort,
-    private readonly configService: ConfigService,
-  ) {}
+  constructor(private readonly authGateway: AuthGatewayPort) {}
 
-  async execute(command: RefreshTokensCommand): Promise<AccessTokenResponseDto> {
+  async execute(command: RefreshTokensCommand): Promise<AuthTokenPair> {
     const result = await this.authGateway.refreshTokens({
       refreshToken: command.refreshToken,
-      requestIp: (command.request.headers['x-real-ip'] as string) ?? command.request.ip ?? '',
-      userAgent: (command.request.headers['user-agent'] as string) ?? '',
+      ...command.metadata,
     });
 
     if (!result.success) {
@@ -46,20 +38,11 @@ export class RefreshTokensHandler implements ICommandHandler<RefreshTokensComman
       }
     }
 
-    setAuthCookies(
-      command.reply,
-      { accessToken: result.accessToken, refreshToken: result.refreshToken, csrfToken: result.csrfToken },
-      this.configService,
-    );
-
     this.logger.log('Refresh token rotation succeeded');
 
-    const mode = this.configService.get<AuthMode>('auth.mode', AuthMode.HYBRID);
-
     return {
-      accessToken: mode !== AuthMode.COOKIES_ONLY ? result.accessToken : undefined,
-      refreshToken: mode !== AuthMode.COOKIES_ONLY ? result.refreshToken : undefined,
-      csrfToken: result.csrfToken,
+      accessToken: result.accessToken,
+      refreshToken: result.refreshToken,
     };
   }
 }

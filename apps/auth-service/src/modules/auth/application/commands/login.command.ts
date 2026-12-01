@@ -7,6 +7,7 @@ export class LoginCommand extends Command<LoginResponse> {
     public readonly password: string,
     public readonly requestIp: string,
     public readonly userAgent: string,
+    public readonly captchaProof: string = '',
   ) {
     super();
   }

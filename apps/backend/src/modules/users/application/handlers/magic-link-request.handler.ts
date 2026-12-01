@@ -1,7 +1,8 @@
 import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
 import { ConfigService } from '@nestjs/config';
 import { Logger } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
+import { randomBytes } from 'node:crypto';
+import { digestAuthToken } from '@libs/auth/auth-token';
 
 import { MagicLinkRequestCommand } from '../commands/magic-link-request.command';
 import { MagicLinkTokenRepository } from '../../domain/repositories/magic-link-token.repository';
@@ -31,7 +32,7 @@ export class MagicLinkRequestHandler implements ICommandHandler<MagicLinkRequest
     this.logger.log(`Magic link requested: email=${email}`);
 
     // Generate unique token
-    const token = randomUUID();
+    const token = randomBytes(32).toString('hex');
 
     // Get TTL from config (default: 10 minutes = 600000ms)
     const ttl = this.configService.get<number>('magicLink.ttl', 600000);
@@ -40,7 +41,7 @@ export class MagicLinkRequestHandler implements ICommandHandler<MagicLinkRequest
     // Create token record
     const tokenData = MagicLinkToken.create({
       email,
-      token,
+      tokenDigest: digestAuthToken(token),
       expiresAt,
       fingerprint,
       userAgent,

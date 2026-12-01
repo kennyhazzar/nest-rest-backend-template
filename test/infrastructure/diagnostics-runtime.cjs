@@ -1,6 +1,6 @@
 // @ts-check
 const assert = require('node:assert/strict');
-const { randomUUID, createHash } = require('node:crypto');
+const { randomUUID, randomBytes, createHash, createHmac } = require('node:crypto');
 const { execFile, spawnSync } = require('node:child_process');
 const { promisify } = require('node:util');
 const fs = require('node:fs');
@@ -10,7 +10,7 @@ const grpc = require('@grpc/grpc-js');
 const protoLoader = require('@grpc/proto-loader');
 const { runDockerSmoke } = require('./docker-smoke.cjs');
 const { withPostgres } = require('./readiness.cjs');
-const { assertOwnedDatabase, nonceHash } = require('./ownership.cjs');
+const { assertOwnedDatabase } = require('./ownership.cjs');
 const { CI_DIRECTORY, validateRecord, verifyArtifactDirectory, safeErrorCode } = require('./diagnostics.cjs');
 const ROOT = path.resolve(__dirname, '../..');
 const execute = promisify(execFile);
@@ -35,20 +35,77 @@ let evidence;
 
 async function main() {
   evidence = evidenceDirectory();
-  const deliberateFailure = new Error('Controlled runtime-secret regression failure');
+  const additionalSecrets = [
+    randomBytes(32).toString('base64url'),
+    'Bearer ' + randomBytes(48).toString('base64url'),
+    '$argon2id$' + randomBytes(32).toString('hex'),
+  ];
+  const deliberateFailure = new Error('Controlled runtime-secret regression failure ' + additionalSecrets.join(' '));
   let token = '';
   let runId = '';
   let guardVerified = false;
   let tokenAbsentFromDatabase = false;
   let expectedFailure = false;
+  let runtimeLogsSafe = false;
+  let runtimeInsertObserved = false;
   try {
     await runDockerSmoke({
+      authArguments: async (context) => {
+        // Instrument only this owned fixture process; no production hook, environment branch
+        // or source change is needed. The oracle uses the real issuer's recovery generator.
+        await withPostgres(context.dsn, context.signal, async (connection) => {
+          await assertOwnedDatabase(connection, context.dsn, context.proofPath);
+        });
+        token = createHmac('sha256', context.nonce).update('m0-runtime-reset-oracle').digest('hex');
+        const preload = path.join(context.tempDir, 'runtime-reset-oracle.cjs');
+        fs.writeFileSync(
+          preload,
+          [
+            "'use strict';",
+            "const {createHmac}=require('node:crypto');",
+            'const seed=process.env.M0_RUNTIME_ORACLE_SEED;',
+            "if(!seed || !/^[a-f0-9]{64}$/.test(seed))throw new Error('ORACLE_SEED_REQUIRED');",
+            'delete process.env.M0_RUNTIME_ORACLE_SEED;',
+            "const {TokenIssuerService}=require('/app/dist/apps/auth-service/apps/auth-service/src/modules/auth/infrastructure/services/token-issuer.service.js');",
+            "if(typeof TokenIssuerService.prototype.generateRecoveryToken!=='function')throw new Error('ORACLE_ISSUER_REQUIRED');",
+            "TokenIssuerService.prototype.generateRecoveryToken=function(){return createHmac('sha256',seed).update('m0-runtime-reset-oracle').digest('hex')};",
+          ].join('\n'),
+          { flag: 'wx', mode: 0o644 },
+        );
+        return [
+          '--mount',
+          'type=bind,source=' + preload + ',target=/app/runtime-reset-oracle.cjs,readonly',
+          '--env',
+          'NODE_OPTIONS=--require=/app/runtime-reset-oracle.cjs',
+          '--env',
+          'M0_RUNTIME_ORACLE_SEED=' + context.nonce,
+        ];
+      },
       beforeRestart: async (context) => {
         runId = context.runId;
         await withPostgres(context.dsn, context.signal, async (client) => {
           // On this SAME connection: Docker labels/proof/config and PostgreSQL nonce marker.
           await assertOwnedDatabase(client, context.dsn, context.proofPath);
           guardVerified = true;
+          const expectedDigest = createHash('sha256').update(token).digest('hex');
+          assert(/^[a-f0-9]{64}$/.test(expectedDigest));
+          // Sequence state is intentionally not transactional: it proves the exact known
+          // secret reached a real INSERT, even though the CHECK rolls the INSERT back.
+          await client.query('CREATE SEQUENCE m0_runtime_secret_probe_calls START 1 INCREMENT 1 NO CYCLE CACHE 1');
+          const initial = await client.query('SELECT is_called FROM m0_runtime_secret_probe_calls');
+          assert.equal(initial.rows[0].is_called, false, 'The fixture observation marker must be fresh');
+          await client.query(
+            `CREATE FUNCTION m0_runtime_secret_probe_observe() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+              IF NEW."tokenDigest" = '${expectedDigest}' THEN
+                PERFORM nextval('m0_runtime_secret_probe_calls');
+              END IF;
+              RETURN NEW;
+            END $$`,
+          );
+          await client.query(
+            'CREATE TRIGGER m0_runtime_secret_probe_observe BEFORE INSERT ON password_reset_token ' +
+              'FOR EACH ROW EXECUTE FUNCTION m0_runtime_secret_probe_observe()',
+          );
           await client.query('ALTER TABLE password_reset_token ADD CONSTRAINT m0_runtime_secret_probe CHECK (false)');
         });
         const definition = protoLoader.loadSync(path.join(ROOT, 'libs/contracts/auth/auth.proto'), {
@@ -65,7 +122,10 @@ async function main() {
         );
         const auth = context.containers['auth-service'];
         const client = new grpc.Client('127.0.0.1:' + auth.ports['50051'], grpc.credentials.createInsecure());
+        const metadata = new grpc.Metadata();
+        metadata.set('x-auth-service-key', context.config.grpc.authService.sharedSecret);
         let rpcFailed = false;
+        let rpcCode;
         try {
           await new Promise((resolve, reject) =>
             client.makeUnaryRequest(
@@ -73,16 +133,19 @@ async function main() {
               method.requestSerialize,
               method.responseDeserialize,
               { email: context.config.admin.email },
+              metadata,
               { deadline: new Date(Date.now() + 5000) },
               (error, value) => (error ? reject(error) : resolve(value)),
             ),
           );
-        } catch {
+        } catch (error) {
           rpcFailed = true;
+          rpcCode = /** @type {import('@grpc/grpc-js').ServiceError} */ (error).code;
         } finally {
           client.close();
         }
         assert(rpcFailed, 'The guarded disposable INSERT must fail');
+        assert.equal(rpcCode, grpc.status.INTERNAL, 'Caller authentication must not mask the controlled DB failure');
 
         // Test oracle only, in memory. Raw application logs and the token are never written or printed.
         const logs = await execute('docker', ['logs', '--tail', '120', auth.id], {
@@ -91,25 +154,18 @@ async function main() {
           maxBuffer: 4 * 1024 * 1024,
         });
         const raw = logs.stdout + '\n' + logs.stderr;
-        const known = new Set([context.nonce, nonceHash(context.nonce)]);
-        /** @param {unknown} value */
-        function collect(value) {
-          if (typeof value === 'string') known.add(value);
-          else if (value && typeof value === 'object') Object.values(value).forEach(collect);
-        }
-        collect(context.config);
-        const candidates = [...new Set(raw.match(/\b[a-f0-9]{64}\b/g) ?? [])].filter((value) => !known.has(value));
-        assert(
-          raw.includes('password_reset_token') && raw.includes('params:'),
-          'Real Drizzle INSERT error must reach container logs',
-        );
-        assert.equal(candidates.length, 1, 'Exactly one disposable runtime reset-token oracle is required');
-        token = candidates[0];
+        runtimeLogsSafe =
+          !raw.includes(token) && !/(?:Failed query:|\bparams:|"(?:params|parameters|query)"\s*:)/i.test(raw);
+        assert(runtimeLogsSafe, 'The application must normalize the controlled auth persistence failure');
+        assert(raw.includes('AUTH_PERSISTENCE_FAILURE'), 'The expected safe persistence failure code must be retained');
         await withPostgres(context.dsn, context.signal, async (connection) => {
           await assertOwnedDatabase(connection, context.dsn, context.proofPath);
+          const marker = await connection.query('SELECT is_called, last_value FROM m0_runtime_secret_probe_calls');
+          runtimeInsertObserved = marker.rows[0].is_called === true && String(marker.rows[0].last_value) === '1';
+          assert(runtimeInsertObserved, 'The known synthetic secret must reach exactly one guarded runtime INSERT');
           const result = await connection.query(
-            'SELECT count(*)::int AS count FROM password_reset_token WHERE token = $1',
-            [token],
+            'SELECT count(*)::int AS count FROM password_reset_token WHERE "tokenDigest" = $1',
+            [createHash('sha256').update(token).digest('hex')],
           );
           tokenAbsentFromDatabase = result.rows[0].count === 0;
         });
@@ -122,7 +178,14 @@ async function main() {
     if (error !== deliberateFailure) throw error;
     expectedFailure = true;
   }
-  assert(expectedFailure && guardVerified && tokenAbsentFromDatabase && token.length === 64);
+  assert(
+    expectedFailure &&
+      guardVerified &&
+      runtimeInsertObserved &&
+      tokenAbsentFromDatabase &&
+      runtimeLogsSafe &&
+      token.length === 64,
+  );
 
   const output = path.join(evidence, 'github-output.txt');
   fs.writeFileSync(output, '', { flag: 'wx', mode: 0o600 });
@@ -165,7 +228,10 @@ async function main() {
   ].map(({ kind, file }) => {
     const text = fs.readFileSync(file, 'utf8');
     validateRecord(JSON.parse(text));
-    const matches = text.split(token).length - 1 + (path.basename(file).includes(token) ? 1 : 0);
+    const matches = [token, ...additionalSecrets].reduce(
+      (count, secret) => count + text.split(secret).length - 1 + (path.basename(file).includes(secret) ? 1 : 0),
+      0,
+    );
     assert.equal(matches, 0, 'Runtime secret must not occur in any CI-targeted file');
     return { kind, file, sha256: createHash('sha256').update(text).digest('hex'), matches };
   });
@@ -174,6 +240,10 @@ async function main() {
     runId,
     tokenSHA256: createHash('sha256').update(token).digest('hex'),
     tokenPersisted: false,
+    runtimeLogsSafe,
+    runtimeInsertObserved,
+    oracle: 'owned-process-issuer-instrumentation',
+    additionalSecretFingerprints: additionalSecrets.map((secret) => createHash('sha256').update(secret).digest('hex')),
     matches: 0,
     guardVerified,
     expectedHarnessFailure: true,

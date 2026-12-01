@@ -14,6 +14,8 @@ export abstract class UserRepository {
 
   abstract findByEmail(email: string, options?: UserFindOneOptions): Promise<User | null>;
 
+  abstract findActiveSessionUser(userId: IdType, sessionId: string): Promise<User | null>;
+
   abstract create(user: User): Promise<User>;
 
   abstract update(userId: IdType, update: UserUpdatePayload): Promise<UpdateAffected>;

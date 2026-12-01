@@ -3,19 +3,24 @@ import { IdType } from '@/interfaces/id.type';
 export class PasswordResetToken {
   id!: IdType;
   userId!: IdType;
-  token!: string;
+  tokenDigest!: string;
+  tokenVersion!: number;
+  revokedAt!: Date | null;
   expiresAt!: Date;
   isUsed!: boolean;
   createdAt!: Date;
 
   static create(payload: {
     userId: IdType;
-    token: string;
+    tokenDigest: string;
+    tokenVersion: number;
     expiresAt: Date;
   }): Omit<PasswordResetToken, 'id' | 'createdAt'> {
     return {
       userId: payload.userId,
-      token: payload.token,
+      tokenDigest: payload.tokenDigest,
+      tokenVersion: payload.tokenVersion,
+      revokedAt: null,
       expiresAt: payload.expiresAt,
       isUsed: false,
     } as Omit<PasswordResetToken, 'id' | 'createdAt'>;
@@ -26,6 +31,6 @@ export class PasswordResetToken {
   }
 
   isValid(): boolean {
-    return !this.isUsed && !this.isExpired();
+    return !this.isUsed && !this.revokedAt && !this.isExpired();
   }
 }

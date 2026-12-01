@@ -1,6 +1,7 @@
 import { Logger, NotFoundException } from '@nestjs/common';
 import { CommandHandler, EventBus, ICommandHandler } from '@nestjs/cqrs';
 import { randomBytes } from 'node:crypto';
+import { digestAuthToken } from '@libs/auth/auth-token';
 import { ConfigService } from '@nestjs/config';
 
 import { UserRepository } from '../../domain/repositories/user.repository';
@@ -35,7 +36,14 @@ export class AdminResetPasswordHandler implements ICommandHandler<AdminResetPass
     const token = randomBytes(32).toString('hex');
     const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000); // 24 hours for admin-initiated
 
-    await this.resetTokenRepository.create(PasswordResetToken.create({ userId, token, expiresAt }));
+    await this.resetTokenRepository.create(
+      PasswordResetToken.create({
+        userId,
+        tokenDigest: digestAuthToken(token),
+        tokenVersion: user.tokenVersion,
+        expiresAt,
+      }),
+    );
 
     const baseUrl = this.configService.getOrThrow<string>('host.origin');
     const resetUrl = `${baseUrl}/reset-password?token=${token}`;

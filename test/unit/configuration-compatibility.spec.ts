@@ -1,7 +1,10 @@
-import { mkdtempSync, writeFileSync, rmSync, lstatSync } from 'node:fs';
+import { mkdtempSync, writeFileSync, rmSync, lstatSync, readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { loadConfiguration } from '../../libs/common/configuration';
+import { loadConfiguration, readConfiguration } from '../../libs/common/configuration';
+import { createAuthTestConfiguration } from '../fixtures/auth.configuration';
+import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
 describe('YAML configuration compatibility', () => {
   let directory = '';
@@ -32,7 +35,7 @@ describe('YAML configuration compatibility', () => {
 
   function load(source: string) {
     writeFileSync(join(directory, 'configuration.yaml'), source);
-    return loadConfiguration();
+    return readConfiguration();
   }
 
   it('preserves nested YAML values and typed environment substitution', () => {
@@ -62,5 +65,51 @@ describe('YAML configuration compatibility', () => {
 
   it('rejects executable JavaScript YAML tags', () => {
     expect(() => load('value: !!js/function "function () { return 1; }"\n')).toThrow(/tag/);
+  });
+
+  it('application startup validates authentication configuration after parsing', () => {
+    writeFileSync(join(directory, 'configuration.yaml'), JSON.stringify(createAuthTestConfiguration()));
+    expect(() => loadConfiguration()).not.toThrow();
+    writeFileSync(join(directory, 'configuration.yaml'), '{}');
+    expect(() => loadConfiguration()).toThrow('AUTH_CONFIG_');
+  });
+
+  it.each([
+    'config.yaml.example',
+    'config.test.yaml.example',
+    'config.production.yaml.example',
+    'docker/config.docker.yaml',
+  ])('published %s resolves with synthetic environment and valid M2 auth policy', (filename) => {
+    const source = readFileSync(resolve(process.cwd(), filename), 'utf8');
+    const substitutions = [...source.matchAll(/\$\{([A-Z0-9_]+)(:-|:\?)([^}]*)\}/g)];
+    const environment = new Map(substitutions.map((match) => [match[1], process.env[match[1]]]));
+    try {
+      // Shadow every referenced environment variable. Existing credentials never enter the fixture.
+      for (const [name] of environment) delete process.env[name];
+      for (const match of substitutions) if (match[2] === ':?') process.env[match[1]] = randomBytes(32).toString('hex');
+      writeFileSync(join(directory, 'configuration.yaml'), source);
+      const loaded = loadConfiguration();
+      const policy = resolveAuthConfiguration((key) =>
+        key
+          .split('.')
+          .reduce<unknown>(
+            (current, part) =>
+              current && typeof current === 'object' ? (current as Record<string, unknown>)[part] : undefined,
+            loaded,
+          ),
+      );
+      expect(policy.csrf.enabled).toBe(true);
+      expect(policy.cookies.accessToken.maxAgeSeconds).toBe(900);
+      if (filename === 'config.production.yaml.example')
+        expect(
+          Object.values(policy.cookies).every(
+            (cookie) => cookie.secure && cookie.name.startsWith('__Host-') && cookie.path === '/',
+          ),
+        ).toBe(true);
+    } finally {
+      for (const [name, value] of environment)
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+    }
   });
 });

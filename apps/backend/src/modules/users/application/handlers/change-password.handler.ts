@@ -15,12 +15,19 @@ export class ChangePasswordHandler implements ICommandHandler<ChangePasswordComm
     private readonly eventBus: EventBus,
   ) {}
 
-  async execute({ userId, currentPassword, newPassword }: ChangePasswordCommand): Promise<{ success: boolean }> {
-    const result = await this.authGateway.changePassword({ userId, currentPassword, newPassword });
+  async execute({
+    userId,
+    currentPassword,
+    newPassword,
+    accessToken,
+  }: ChangePasswordCommand): Promise<{ success: boolean }> {
+    const result = await this.authGateway.changePassword({ userId, currentPassword, newPassword, accessToken });
 
     if (!result.success) {
       this.logger.warn(`Password change rejected: userId=${userId} reason=${result.failureReason}`);
       switch (result.failureReason) {
+        case ChangePasswordFailureReason.INVALID_SESSION:
+          throw new UnauthorizedException('user.auth.tokenStale');
         case ChangePasswordFailureReason.WEAK_PASSWORD:
           throw new BadRequestException('user.auth.passwordMinLength');
         case ChangePasswordFailureReason.USER_NOT_FOUND:

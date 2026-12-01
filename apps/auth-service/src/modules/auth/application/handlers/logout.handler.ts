@@ -1,29 +1,27 @@
 import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
-import { Logger } from '@nestjs/common';
-
+import { digestAuthToken } from '@libs/auth/auth-token';
 import { LogoutResponse } from '@libs/contracts/auth';
-import { RefreshTokenRepository } from '../../domain/repositories/refresh-token.repository';
-import { TokenIssuerService } from '../../infrastructure/services/token-issuer.service';
+import { AuthStateRepository } from '../ports/auth-state.repository';
+import { AuthTokenIssuer } from '../ports/auth-token-issuer.port';
 import { LogoutCommand } from '../commands/logout.command';
 
 @CommandHandler(LogoutCommand)
 export class LogoutHandler implements ICommandHandler<LogoutCommand> {
-  private readonly logger = new Logger(LogoutHandler.name);
-
   constructor(
-    private readonly tokenIssuer: TokenIssuerService,
-    private readonly refreshTokenRepository: RefreshTokenRepository,
+    private readonly state: AuthStateRepository,
+    private readonly issuer: AuthTokenIssuer,
   ) {}
 
   async execute(command: LogoutCommand): Promise<LogoutResponse> {
-    const credentials = await this.tokenIssuer.validateRefreshToken(command.refreshToken);
-    if (!credentials) {
-      this.logger.warn('Logout rejected: reason=invalid_refresh_token');
-      return { success: false };
-    }
-
-    const success = await this.refreshTokenRepository.revokeByToken(command.refreshToken);
-    this.logger.log(`Logout processed: userId=${credentials.userId} success=${success}`);
-    return { success };
+    const claims = this.issuer.validateRefreshToken(command.refreshToken);
+    if (!claims) return { success: false };
+    return this.state.withUserTransaction(claims.sub, async (transaction) => {
+      const session = await transaction.findSessionForUpdate(claims.sid);
+      const token = await transaction.findRefreshForUpdate(digestAuthToken(command.refreshToken));
+      if (!session || !token || token.sessionId !== claims.sid || token.userId !== claims.sub)
+        return { success: false };
+      await transaction.revokeSession(session.id, new Date());
+      return { success: true };
+    });
   }
 }

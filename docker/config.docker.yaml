@@ -19,6 +19,7 @@ host:
   port: 3000
   origin: http://localhost:3000
   environment: development
+  trustedProxies: false # Set only an explicit trusted IP/CIDR list behind an ingress
 
 swagger:
   enabled: true
@@ -39,11 +40,11 @@ redis:
   password: ${REDIS_PASSWORD:-}
 
 jwt:
-  algorithmJwt: HS256
   algorithm: SHA512
   access:
     token: ${JWT_ACCESS_TOKEN:?JWT_ACCESS_TOKEN is required}
     expires: ${JWT_ACCESS_EXPIRES:-15min}
+    jwtAlgorithm: HS256
   refresh:
     token: ${JWT_REFRESH_TOKEN:?JWT_REFRESH_TOKEN is required}
     expires: ${JWT_REFRESH_EXPIRES:-7days}
@@ -56,31 +57,33 @@ security:
 grpc:
   authService:
     port: 50051
+    sharedSecret: ${AUTH_RPC_SECRET:?AUTH_RPC_SECRET must be a random secret of at least 32 bytes}
     url: ${AUTH_SERVICE_GRPC_URL:-auth-service:50051}
 
 auth:
   mode: HYBRID
+  trustedOrigins: [http://localhost:3000, http://localhost:5173]
   csrf:
-    enabled: false
+    enabled: true
   cookies:
     accessToken:
       name: accessToken
       httpOnly: true
       secure: false
       sameSite: lax
-      maxAge: 900000
+      maxAgeSeconds: 900
     refreshToken:
       name: refreshToken
       httpOnly: true
       secure: false
       sameSite: lax
-      maxAge: 604800000
+      maxAgeSeconds: 604800
     csrf:
       name: csrf-token
       httpOnly: false
       secure: false
       sameSite: lax
-      maxAge: 604800000
+      maxAgeSeconds: 604800
 
 cors:
   enabled: true
@@ -107,3 +110,10 @@ s3:
 observability:
   zabbix:
     enabled: ${ZABBIX_ENABLED:-false}
+
+# Required independent HMAC key for CAPTCHA answers and exact account subject binding.
+captcha:
+  hashPepper: ${CAPTCHA_HASH_PEPPER:?CAPTCHA_HASH_PEPPER must be a random secret of at least 32 bytes}
+  challengeTtlSeconds: 180
+  proofTtlSeconds: 180
+  maxAttemptsPerChallenge: 2

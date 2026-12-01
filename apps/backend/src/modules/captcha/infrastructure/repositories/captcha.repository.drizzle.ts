@@ -1,4 +1,5 @@
 import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { timingSafeEqual } from 'node:crypto';
 import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
@@ -22,6 +23,8 @@ import {
   CreateCaptchaChallengeData,
   CreateCaptchaConfigData,
   CreateCaptchaTemplateData,
+  VerifyCaptchaAttemptData,
+  VerifyCaptchaAttemptResult,
 } from '../../domain/repositories/captcha.repository';
 
 type TemplateRow = typeof schema.captchaTemplate.$inferSelect;
@@ -178,6 +181,77 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
   async createAttempt(data: CreateCaptchaAttemptData): Promise<CaptchaAttempt> {
     const [row] = await this.db.insert(schema.captchaAttempt).values(data).returning();
     return this.toAttempt(row);
+  }
+
+  async verifyChallengeAttempt(data: VerifyCaptchaAttemptData): Promise<VerifyCaptchaAttemptResult> {
+    return this.db.transaction(async (tx) => {
+      const [challenge] = await tx
+        .select()
+        .from(schema.captchaChallenge)
+        .where(eq(schema.captchaChallenge.id, data.challengeId))
+        .for('update');
+      if (!challenge) return { status: 'not-found' };
+      if (challenge.status !== 'pending') return { status: 'closed' };
+      const now = new Date();
+      const [asset] = await tx
+        .select()
+        .from(schema.captchaAsset)
+        .where(eq(schema.captchaAsset.id, challenge.assetId))
+        .for('update');
+      const terminal = async (status: CaptchaChallengeStatus) => {
+        await tx
+          .update(schema.captchaChallenge)
+          .set({ status, completedAt: now })
+          .where(eq(schema.captchaChallenge.id, challenge.id));
+        if (asset && asset.status === 'reserved') {
+          await tx
+            .update(schema.captchaAsset)
+            .set({ status: CaptchaAssetStatus.USED, usedCount: sql`${schema.captchaAsset.usedCount} + 1` })
+            .where(eq(schema.captchaAsset.id, asset.id));
+        }
+      };
+      if (challenge.expiresAt <= now || (asset && asset.expiresAt <= now)) {
+        await terminal(CaptchaChallengeStatus.EXPIRED);
+        return { status: 'expired' };
+      }
+      if (challenge.attemptsCount >= data.maxAttempts) {
+        await terminal(CaptchaChallengeStatus.FAILED);
+        return { status: 'too-many-attempts' };
+      }
+      if (!asset || asset.status !== 'reserved' || !challenge.subjectHash) return { status: 'asset-unavailable' };
+      const expected = Buffer.from(asset.answerNormalizedHash);
+      const supplied = Buffer.from(data.answerHash);
+      const success = expected.length === supplied.length && timingSafeEqual(expected, supplied);
+      const attemptsCount = challenge.attemptsCount + 1;
+      await tx.insert(schema.captchaAttempt).values({
+        challengeId: challenge.id,
+        answerHash: data.answerHash,
+        isSuccess: success,
+        solveTimeMs: Math.max(0, now.getTime() - challenge.createdAt.getTime()),
+        ipHash: data.ipHash,
+        userAgentHash: data.userAgentHash,
+      });
+      await tx
+        .update(schema.captchaChallenge)
+        .set({ attemptsCount })
+        .where(eq(schema.captchaChallenge.id, challenge.id));
+      const attemptsLeft = success ? 0 : Math.max(0, data.maxAttempts - attemptsCount);
+      if (success) {
+        await tx.insert(schema.captchaProof).values({
+          challengeId: challenge.id,
+          tokenDigest: data.proofDigest,
+          context: challenge.context,
+          subjectHash: challenge.subjectHash,
+          expiresAt: new Date(
+            Math.min(data.proofExpiresAt.getTime(), challenge.expiresAt.getTime(), asset.expiresAt.getTime()),
+          ),
+        });
+        await terminal(CaptchaChallengeStatus.PASSED);
+      } else if (attemptsLeft === 0) {
+        await terminal(CaptchaChallengeStatus.FAILED);
+      }
+      return { status: 'verified', success, attemptsLeft };
+    });
   }
 
   async countAssetsByStatus(): Promise<Array<{ status: string; difficulty: string; count: number }>> {

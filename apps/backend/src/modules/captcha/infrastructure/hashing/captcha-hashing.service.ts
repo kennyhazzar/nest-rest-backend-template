@@ -1,6 +1,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 import { CaptchaHashingPort } from '../../application/ports/captcha.ports';
 
 @Injectable()
@@ -9,11 +10,7 @@ export class HmacCaptchaHashingService extends CaptchaHashingPort {
 
   constructor(configService: ConfigService) {
     super();
-    this.secret =
-      configService.get<string>('captcha.hashPepper') ??
-      configService.get<string>('jwt.access.secret') ??
-      configService.get<string>('jwt.secret') ??
-      'development-captcha-secret-change-me';
+    this.secret = resolveAuthConfiguration((key) => configService.get<unknown>(key)).captchaHashPepper;
   }
 
   hashAnswer(normalizedAnswer: string): string {

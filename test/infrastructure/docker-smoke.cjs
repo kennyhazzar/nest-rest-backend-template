@@ -17,8 +17,8 @@ async function request(url, options = {}) {
   return fetch(url, { ...options, signal: AbortSignal.timeout(5000) });
 }
 
-/** @param {number} port @param {string} email @param {string} password */
-async function grpcLogin(port, email, password) {
+/** @param {number} port @param {string} email @param {string} password @param {string} sharedSecret */
+async function grpcLogin(port, email, password, sharedSecret) {
   const definition = protoLoader.loadSync(path.join(ROOT, 'libs/contracts/auth/auth.proto'), {
     keepCase: false,
     longs: String,
@@ -33,6 +33,8 @@ async function grpcLogin(port, email, password) {
     service.Login
   );
   const client = new grpc.Client('127.0.0.1:' + port, grpc.credentials.createInsecure());
+  const metadata = new grpc.Metadata();
+  metadata.set('x-auth-service-key', sharedSecret);
   try {
     /** @type {RpcResponse} */
     const response = await new Promise((resolve, reject) => {
@@ -41,6 +43,7 @@ async function grpcLogin(port, email, password) {
         method.requestSerialize,
         method.responseDeserialize,
         { email, password },
+        metadata,
         { deadline: new Date(Date.now() + 5000) },
         (error, value) => (error ? reject(error) : value ? resolve(value) : reject(new Error('No RPC response'))),
       );
@@ -53,7 +56,7 @@ async function grpcLogin(port, email, password) {
 }
 
 /** The optional hook exercises a real runtime failure through the same capture/cleanup path.
- * @param {{beforeRestart?:(context:Awaited<ReturnType<typeof import('./environment.cjs').createEnvironment>>) => Promise<void>}} [options]
+ * @param {{beforeRestart?:(context:Awaited<ReturnType<typeof import('./environment.cjs').createEnvironment>>) => Promise<void>, authArguments?:(context:Awaited<ReturnType<typeof import('./environment.cjs').createEnvironment>>) => Promise<string[]>}} [options]
  */
 async function runDockerSmoke(options = {}) {
   /** @type {import('./diagnostics.cjs').DiagnosticContext | undefined} */
@@ -133,7 +136,9 @@ async function runDockerSmoke(options = {}) {
           'NODE_ENV=test',
         ];
         operation = 'auth-startup';
-        const auth = await context.addContainer('auth-service', tags.auth, args, [50051]);
+        // Optional fixture instrumentation stays outside release images and production configuration.
+        const authArgs = [...args, ...((await options.authArguments?.(context)) ?? [])];
+        const auth = await context.addContainer('auth-service', tags.auth, authArgs, [50051]);
         operation = 'auth-readiness';
         await waitFor((signal) => tcpReady(auth.ports['50051'], signal), 'Docker auth-service', 90000, context.signal);
         operation = 'container-startup';
@@ -161,11 +166,16 @@ async function runDockerSmoke(options = {}) {
         const document = /** @type {{paths?:Record<string,unknown>}} */ (await docs.json());
         assert(document.paths?.['/api/v1/auth/login'], 'Swagger document must contain real auth routes');
         operation = 'grpc-login';
-        await grpcLogin(auth.ports['50051'], config.admin.email, config.admin.password);
+        await grpcLogin(
+          auth.ports['50051'],
+          config.admin.email,
+          config.admin.password,
+          config.grpc.authService.sharedSecret,
+        );
         operation = 'rest-login';
         const response = await request(base + '/api/v1/auth/login', {
           method: 'POST',
-          headers: { 'content-type': 'application/json' },
+          headers: { 'content-type': 'application/json', 'x-auth-transport': 'bearer' },
           body: JSON.stringify({ email: config.admin.email, password: config.admin.password }),
         });
         assert.equal(response.status, 201, 'REST login must call the real gRPC auth-service');

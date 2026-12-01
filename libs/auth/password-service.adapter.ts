@@ -54,8 +54,8 @@ export class PasswordServiceAdapter extends PasswordService {
     if (hashType === PasswordHashType.ARGON2ID) {
       try {
         return await argon2.verify(storedHash, password.normalize());
-      } catch (error) {
-        this.logger.error('Argon2 verification failed', error);
+      } catch {
+        this.logger.error('AUTH_PASSWORD_VERIFY_FAILED');
         return false;
       }
     }

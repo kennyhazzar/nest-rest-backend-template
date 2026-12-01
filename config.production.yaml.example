@@ -16,6 +16,7 @@ host:
   port: 3000
   origin: https://yourdomain.com
   environment: production
+  trustedProxies: false # Configure only explicit ingress IPs/CIDRs; never trust arbitrary forwarded headers
 
 swagger:
   enabled: true
@@ -39,6 +40,7 @@ cors:
     - Accept
     - X-Requested-With
     - X-CSRF-Token
+    - X-Auth-Transport
 
 database:
   username: ${POSTGRES_USER:?POSTGRES_USER is required}
@@ -60,14 +62,13 @@ redis:
 throttle:
   ttl: 60000 # 60 seconds
   limit: 100 # Max requests per TTL
-  trustProxy: true # Important for production behind proxy/load balancer
 
 jwt:
-  algorithmJwt: HS256
   algorithm: SHA512
   access:
     token: ${JWT_ACCESS_TOKEN:?JWT_ACCESS_TOKEN is required}
     expires: ${JWT_ACCESS_EXPIRES:-15min}
+    jwtAlgorithm: HS256
   refresh:
     token: ${JWT_REFRESH_TOKEN:?JWT_REFRESH_TOKEN is required}
     expires: ${JWT_REFRESH_EXPIRES:-7days}
@@ -80,6 +81,7 @@ security:
 grpc:
   authService:
     port: 50051
+    sharedSecret: ${AUTH_RPC_SECRET:?AUTH_RPC_SECRET must be a random secret of at least 32 bytes}
     url: ${AUTH_SERVICE_GRPC_URL:-auth-service:50051}
 
 # Authentication configuration
@@ -89,33 +91,52 @@ auth:
   # - COOKIES_ONLY: web only, maximum security with httpOnly cookies
   # - RESPONSE_ONLY: tokens in response only (legacy mode for mobile)
   mode: HYBRID
+  trustedOrigins: [https://yourdomain.com]
 
   csrf:
     # IMPORTANT: Enable CSRF protection in production for web applications
-    # CSRF is strictly enforced in production (GraphiQL should be disabled anyway)
+    # GET /api/v1/auth/csrf before browser login; send its proof as X-CSRF-Token
     enabled: true
+    preauthMaxAgeSeconds: 600
 
   cookies:
     accessToken:
-      name: accessToken
+      name: __Host-accessToken
       httpOnly: true # XSS protection - JavaScript cannot access
       secure: true # REQUIRED in production - HTTPS only
       sameSite: strict # Maximum CSRF protection for production
-      maxAge: 900000 # 15 minutes (900000ms)
+      path: /
+      maxAgeSeconds: 900 # Integer seconds, additionally capped by JWT exp
 
     refreshToken:
-      name: refreshToken
+      name: __Host-refreshToken
       httpOnly: true # XSS protection - JavaScript cannot access
       secure: true # REQUIRED in production - HTTPS only
       sameSite: strict # Maximum CSRF protection for production
-      maxAge: 604800000 # 7 days (604800000ms)
+      path: /
+      maxAgeSeconds: 604800 # Integer seconds, additionally capped by absolute session/JWT exp
 
     csrf:
-      name: csrf-token
+      name: __Host-csrf-token
       httpOnly: false # Must be readable by JavaScript for CSRF header
       secure: true # REQUIRED in production - HTTPS only
       sameSite: strict # Maximum CSRF protection for production
-      maxAge: 604800000 # 7 days (604800000ms)
+      path: /
+      maxAgeSeconds: 604800
+
+    csrfSeed:
+      name: __Host-csrf-seed
+      httpOnly: true
+      secure: true
+      sameSite: strict
+      path: /
+      maxAgeSeconds: 600
+
+captcha:
+  hashPepper: ${CAPTCHA_HASH_PEPPER:?CAPTCHA_HASH_PEPPER must be a random secret of at least 32 bytes}
+  challengeTtlSeconds: 180
+  proofTtlSeconds: 180
+  maxAttemptsPerChallenge: 2
 
 # Email configuration
 mailer:

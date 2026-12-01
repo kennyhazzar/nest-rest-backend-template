@@ -24,6 +24,8 @@ import {
 import { PasswordResetTokenRepositoryDrizzle } from './infrastructure/repositories/drizzle/password-reset-token-repository.drizzle';
 import { AuthController, UserController, UserRoleController } from './presentation/controllers';
 import { AuthGrpcGatewayAdapter } from './infrastructure/adapters/auth-grpc-gateway.adapter';
+import { HttpAuthService } from './infrastructure/adapters/http-auth.service';
+import { LogoutAllHandler } from './application/handlers/logout-all.handler';
 import { PasswordServiceAdapter } from '@libs/auth/password-service.adapter';
 import { JwtStrategy } from './infrastructure/strategies/jwt.strategy';
 import { AuthTokenVersionService, PoliciesService } from './infrastructure/services';
@@ -54,6 +56,7 @@ import {
 } from './application/handlers';
 
 const CommandHandlers = [
+  LogoutAllHandler,
   LoginUserHandler,
   UserLogoutHandler,
   RefreshTokensHandler,
@@ -104,6 +107,7 @@ const QueryHandlers = [
   ],
   providers: [
     JwtStrategy,
+    HttpAuthService,
     CaslAbilityFactory,
     PoliciesService,
     AuthTokenVersionService,
@@ -118,6 +122,7 @@ const QueryHandlers = [
     { provide: AuthGatewayPort, useClass: AuthGrpcGatewayAdapter },
   ],
   exports: [
+    HttpAuthService,
     UserRepository,
     PasswordService,
     PoliciesService,

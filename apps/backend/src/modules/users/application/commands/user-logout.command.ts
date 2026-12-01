@@ -1,13 +1,7 @@
 import { Command } from '@nestjs/cqrs';
-import { FastifyReply } from 'fastify';
 
-import { LogoutResponseDto } from '../../presentation/dtos';
-
-export class UserLogoutCommand extends Command<LogoutResponseDto> {
-  constructor(
-    public readonly refreshToken: string,
-    public readonly reply: FastifyReply,
-  ) {
+export class UserLogoutCommand extends Command<{ success: boolean; message: string }> {
+  constructor(public readonly refreshToken: string) {
     super();
   }
 }

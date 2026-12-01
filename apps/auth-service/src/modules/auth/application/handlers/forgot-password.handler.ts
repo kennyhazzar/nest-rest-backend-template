@@ -1,13 +1,12 @@
-import { randomBytes } from 'node:crypto';
-import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
-import { ConfigService } from '@nestjs/config';
 import { Logger } from '@nestjs/common';
-
+import { ConfigService } from '@nestjs/config';
+import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
+import { digestAuthToken } from '@libs/auth/auth-token';
 import { ForgotPasswordResponse } from '@libs/contracts/auth';
-import { AuthUserRepository } from '../../domain/repositories/auth-user.repository';
-import { PasswordResetTokenRepository } from '../../domain/repositories/password-reset-token.repository';
-import { PasswordResetToken } from '../../domain/entities/password-reset-token.entity';
-import { MailProducerService } from '../../infrastructure/services/mail-producer.service';
+import { activeAccount } from '../auth-policy';
+import { AuthStateRepository } from '../ports/auth-state.repository';
+import { AuthTokenIssuer } from '../ports/auth-token-issuer.port';
+import { AuthMailPort } from '../ports/auth-mail.port';
 import { ForgotPasswordCommand } from '../commands/forgot-password.command';
 
 @CommandHandler(ForgotPasswordCommand)
@@ -15,41 +14,42 @@ export class ForgotPasswordHandler implements ICommandHandler<ForgotPasswordComm
   private readonly logger = new Logger(ForgotPasswordHandler.name);
 
   constructor(
-    private readonly userRepository: AuthUserRepository,
-    private readonly resetTokenRepository: PasswordResetTokenRepository,
-    private readonly mailProducer: MailProducerService,
-    private readonly configService: ConfigService,
+    private readonly state: AuthStateRepository,
+    private readonly issuer: AuthTokenIssuer,
+    private readonly mail: AuthMailPort,
+    private readonly config: ConfigService,
   ) {}
 
-  async execute({ email }: ForgotPasswordCommand): Promise<ForgotPasswordResponse> {
-    this.logger.log(`Password reset requested: email=${email}`);
-    const user = await this.userRepository.findByEmail(email);
-    if (!user || user.blocked) {
-      this.logger.warn(
-        `Password reset request accepted without email dispatch: email=${email} reason=${!user ? 'user_not_found' : 'user_blocked'}`,
-      );
-      return { success: true, userId: '' };
-    }
-
-    const token = randomBytes(32).toString('hex');
-    const ttlMs = 60 * 60 * 1000; // 1 hour
-    const expiresAt = new Date(Date.now() + ttlMs);
-
-    await this.resetTokenRepository.create(PasswordResetToken.create({ userId: user.id, token, expiresAt }));
-
-    const baseUrl = this.configService.getOrThrow<string>('host.origin');
-    const resetUrl = `${baseUrl}/reset-password?token=${token}`;
-
-    await this.mailProducer.queueMail({
-      to: email,
-      subject: 'Сброс пароля',
-      template: 'reset-password',
-      context: { resetUrl, expiryMinutes: 60 },
+  async execute(command: ForgotPasswordCommand): Promise<ForgotPasswordResponse> {
+    const snapshot = await this.state.findUserByEmail(command.email);
+    if (!activeAccount(snapshot)) return { success: true, userId: '' };
+    const token = this.issuer.generateRecoveryToken();
+    const persisted = await this.state.withUserTransaction(snapshot.id, async (transaction) => {
+      const user = transaction.user;
+      if (!activeAccount(user) || user.email !== snapshot.email) return false;
+      await transaction.createRecovery({
+        userId: user.id,
+        tokenDigest: digestAuthToken(token),
+        tokenVersion: user.tokenVersion,
+        expiresAt: new Date(Date.now() + 60 * 60 * 1000),
+        isUsed: false,
+        revokedAt: null,
+      });
+      return true;
     });
-
-    this.logger.log(
-      `Password reset email queued: userId=${user.id} email=${email} expiresAt=${expiresAt.toISOString()}`,
-    );
-    return { success: true, userId: user.id };
+    if (!persisted) return { success: true, userId: '' };
+    try {
+      const origin = this.config.getOrThrow<string>('host.origin');
+      await this.mail.queueMail({
+        to: snapshot.email,
+        subject: 'Сброс пароля',
+        template: 'reset-password',
+        context: { resetUrl: origin + '/reset-password?token=' + token, expiryMinutes: 60 },
+      });
+    } catch {
+      // Persistence has committed. Public response stays uniform; durable recovery is M3.
+      this.logger.error('AUTH_RECOVERY_ENQUEUE_FAILED');
+    }
+    return { success: true, userId: snapshot.id };
   }
 }

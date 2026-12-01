@@ -1,42 +1,54 @@
 import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
-import { Logger } from '@nestjs/common';
-
 import { PasswordService } from '@libs/auth/password.service';
+import { digestAuthToken } from '@libs/auth/auth-token';
 import { ResetPasswordFailureReason, ResetPasswordResponse } from '@libs/contracts/auth';
-import { AuthUserRepository } from '../../domain/repositories/auth-user.repository';
-import { PasswordResetTokenRepository } from '../../domain/repositories/password-reset-token.repository';
-import { RefreshTokenRepository } from '../../domain/repositories/refresh-token.repository';
+import { activeAccount, sameCredentialSnapshot } from '../auth-policy';
+import { AuthStateRepository } from '../ports/auth-state.repository';
 import { ResetPasswordCommand } from '../commands/reset-password.command';
+
+const denied = (failureReason = ResetPasswordFailureReason.TOKEN_INVALID_OR_EXPIRED): ResetPasswordResponse => ({
+  success: false,
+  userId: '',
+  failureReason,
+});
 
 @CommandHandler(ResetPasswordCommand)
 export class ResetPasswordHandler implements ICommandHandler<ResetPasswordCommand> {
-  private readonly logger = new Logger(ResetPasswordHandler.name);
-
   constructor(
-    private readonly userRepository: AuthUserRepository,
-    private readonly resetTokenRepository: PasswordResetTokenRepository,
-    private readonly passwordService: PasswordService,
-    private readonly refreshTokenRepository: RefreshTokenRepository,
+    private readonly state: AuthStateRepository,
+    private readonly passwords: PasswordService,
   ) {}
 
-  async execute({ token, newPassword }: ResetPasswordCommand): Promise<ResetPasswordResponse> {
-    if (newPassword.length < 12) {
-      this.logger.warn('Password reset rejected: reason=new_password_too_short');
-      return { success: false, userId: '', failureReason: ResetPasswordFailureReason.WEAK_PASSWORD };
+  async execute(command: ResetPasswordCommand): Promise<ResetPasswordResponse> {
+    if (command.newPassword.length < 12 || command.newPassword.length > 128) {
+      return denied(ResetPasswordFailureReason.WEAK_PASSWORD);
     }
-
-    const record = await this.resetTokenRepository.findByToken(token);
-    if (!record || !record.isValid()) {
-      this.logger.warn('Password reset rejected: reason=reset_token_invalid_or_expired');
-      return { success: false, userId: '', failureReason: ResetPasswordFailureReason.TOKEN_INVALID_OR_EXPIRED };
-    }
-
-    const passwordHash = await this.passwordService.hashPassword(newPassword);
-    await this.userRepository.update(record.userId, { password: passwordHash });
-    await this.resetTokenRepository.markUsed(record.id);
-    await this.refreshTokenRepository.revokeAllForUser(record.userId);
-    this.logger.log(`Password reset completed: userId=${record.userId} refreshTokensRevoked=true`);
-
-    return { success: true, userId: record.userId, failureReason: '' };
+    const digest = digestAuthToken(command.token);
+    const candidate = await this.state.findRecovery(digest);
+    if (!candidate || candidate.isUsed || candidate.revokedAt || candidate.expiresAt.getTime() <= Date.now())
+      return denied();
+    const snapshot = await this.state.findUserById(candidate.userId);
+    if (!activeAccount(snapshot) || snapshot.tokenVersion !== candidate.tokenVersion) return denied();
+    const passwordHash = await this.passwords.hashPassword(command.newPassword);
+    return this.state.withUserTransaction(candidate.userId, async (transaction) => {
+      const current = transaction.user;
+      if (!activeAccount(current) || !sameCredentialSnapshot(current, snapshot)) return denied();
+      await transaction.lockAllSessions();
+      const record = await transaction.findRecoveryForUpdate(digest);
+      if (
+        !record ||
+        record.isUsed ||
+        record.revokedAt ||
+        record.expiresAt.getTime() <= Date.now() ||
+        record.tokenVersion !== current.tokenVersion
+      )
+        return denied();
+      const now = new Date();
+      await transaction.updateUser({ password: passwordHash, tokenVersion: current.tokenVersion + 1 });
+      await transaction.consumeRecovery(record.id);
+      await transaction.revokeAllSessions(now);
+      await transaction.revokeRecovery(now);
+      return { success: true, userId: current.id, failureReason: '' };
+    });
   }
 }

@@ -3,6 +3,7 @@ import { BaseExceptionFilter } from '@nestjs/core';
 import { Catch, ArgumentsHost, HttpException, HttpServer, HttpStatus } from '@nestjs/common';
 import { PinoLogger } from 'nestjs-pino';
 import { I18nService } from '@/i18n';
+import { httpLogPath } from '@/common/http-log-summary';
 
 @Catch()
 export class AllExceptionFilter extends BaseExceptionFilter<HttpException> {
@@ -62,7 +63,7 @@ export class AllExceptionFilter extends BaseExceptionFilter<HttpException> {
 
     try {
       const payload = {
-        msg: exception?.message,
+        msg: this.getErrorCode(exception, status),
         requestId: request?.id,
         userId: request?.userId,
         roleId: request?.roleId,
@@ -71,7 +72,7 @@ export class AllExceptionFilter extends BaseExceptionFilter<HttpException> {
         context: 'HTTP',
         statusCode: status,
         method: request?.method,
-        url: request?.url,
+        url: httpLogPath(request?.url),
         responseStatusCode: response?.statusCode,
       };
 
@@ -176,7 +177,7 @@ export class AllExceptionFilter extends BaseExceptionFilter<HttpException> {
    * — this leaks schema structure AND parameter values (user data).
    * We must intercept ALL such errors before they reach the client.
    *
-   * The full error (with SQL) is still written to logs for Zabbix/debugging.
+   * SQL/parameters are never written to the HTTP error log.
    */
   private parseDatabaseError(exception: unknown): { status: HttpStatus; safeMessage: string } | null {
     if (!(exception instanceof Error)) return null;

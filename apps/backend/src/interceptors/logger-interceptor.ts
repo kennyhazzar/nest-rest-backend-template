@@ -2,6 +2,7 @@ import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nes
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { PinoLogger } from 'nestjs-pino';
 import { Observable, tap } from 'rxjs';
+import { httpLogPath } from '@/common/http-log-summary';
 
 @Injectable()
 export class LoggerInterceptor implements NestInterceptor {
@@ -28,7 +29,7 @@ export class LoggerInterceptor implements NestInterceptor {
       context: context.getClass().name ?? 'HTTP',
       statusCode: reply.statusCode,
       method: req.method,
-      url: req.url,
+      url: httpLogPath(req.url),
       responseSummary: summarizeResponse(data),
       msg: 'HTTP request completed',
     });
@@ -51,7 +52,17 @@ function summarizeResponse(data: unknown): Record<string, unknown> {
 }
 
 function isSensitiveKey(key: string): boolean {
-  return ['accessToken', 'refreshToken', 'csrfToken', 'token', 'password', 'currentPassword', 'newPassword'].includes(
-    key,
-  );
+  return [
+    'accessToken',
+    'refreshToken',
+    'csrfToken',
+    'token',
+    'password',
+    'currentPassword',
+    'newPassword',
+    'captchaProof',
+    'proof',
+    'answer',
+    'tokenDigest',
+  ].includes(key);
 }

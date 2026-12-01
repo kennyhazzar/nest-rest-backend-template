@@ -1,215 +1,171 @@
-import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
+import { randomUUID } from 'node:crypto';
 import { Logger } from '@nestjs/common';
-
+import { ConfigService } from '@nestjs/config';
+import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
 import { PasswordService } from '@libs/auth/password.service';
+import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
+import { digestAuthToken } from '@libs/auth/auth-token';
+import { hashCaptchaSubject } from '@libs/auth/captcha-proof';
 import { LoginFailureReason, LoginResponse } from '@libs/contracts/auth';
 import { AuthUser } from '../../domain/entities/auth-user.entity';
-import { AuthUserRepository } from '../../domain/repositories/auth-user.repository';
-import { RefreshTokenRepository } from '../../domain/repositories/refresh-token.repository';
-import { TokenIssuerService } from '../../infrastructure/services/token-issuer.service';
-import { MailProducerService } from '../../infrastructure/services/mail-producer.service';
 import { LoginCommand } from '../commands/login.command';
+import {
+  CAPTCHA_ATTEMPT_THRESHOLD,
+  LOCK_ATTEMPT_THRESHOLD,
+  LOCK_DURATION_MS,
+  activeAccount,
+  credentialsFor,
+  currentFailureCount,
+  sameCredentialSnapshot,
+} from '../auth-policy';
+import { AuthStateRepository } from '../ports/auth-state.repository';
+import { AuthTokenIssuer } from '../ports/auth-token-issuer.port';
+import { AuthMailPort } from '../ports/auth-mail.port';
 
-const CAPTCHA_ATTEMPT_THRESHOLD = 3;
-const LOCK_ATTEMPT_THRESHOLD = 5;
-const LOCK_DURATION_MS = 30 * 60 * 1000;
-const FAILED_LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const EMPTY = { accessToken: '', refreshToken: '', csrfToken: '', userId: '', email: '' };
+function denied(reason: LoginFailureReason, lockedUntil = '', requiresCaptcha = false): LoginResponse {
+  return { ...EMPTY, success: false, failureReason: reason, lockedUntil, requiresCaptcha };
+}
+interface LoginTransition {
+  response: LoginResponse;
+  lockNotice?: { user: AuthUser; until: Date };
+}
 
-const NO_TOKENS = { accessToken: '', refreshToken: '', csrfToken: '', userId: '', email: '' };
-
-/**
- * Mirrors apps/backend's (former) LoginUserHandler business logic verbatim — this is the
- * code whose Argon2 verify was measured to saturate CPU under a login surge; it now runs
- * here instead, isolated from the rest of the product. apps/backend keeps a thin handler of
- * the same name that calls this service over gRPC and translates the result back into the
- * same events/exceptions/i18n keys it always produced.
- */
 @CommandHandler(LoginCommand)
 export class LoginHandler implements ICommandHandler<LoginCommand> {
   private readonly logger = new Logger(LoginHandler.name);
+  private readonly captchaPepper: string;
 
   constructor(
-    private readonly userRepository: AuthUserRepository,
-    private readonly passwordService: PasswordService,
-    private readonly tokenIssuer: TokenIssuerService,
-    private readonly refreshTokenRepository: RefreshTokenRepository,
-    private readonly mailProducer: MailProducerService,
-  ) {}
+    private readonly state: AuthStateRepository,
+    private readonly passwords: PasswordService,
+    private readonly issuer: AuthTokenIssuer,
+    private readonly mail: AuthMailPort,
+    config: ConfigService,
+  ) {
+    this.captchaPepper = resolveAuthConfiguration((key) => config.get<unknown>(key)).captchaHashPepper;
+  }
 
   async execute(command: LoginCommand): Promise<LoginResponse> {
-    const { email, password } = command;
-
-    const user = await this.userRepository.findByEmail(email, { includePassword: true });
-
-    if (!user) {
-      this.logger.warn(`Login failed: email=${email} reason=user_not_found`);
-      return {
-        ...NO_TOKENS,
-        success: false,
-        failureReason: LoginFailureReason.USER_NOT_FOUND,
-        lockedUntil: '',
-        requiresCaptcha: false,
-      };
+    const snapshot = await this.state.findUserByEmail(command.email);
+    if (!snapshot) return denied(LoginFailureReason.USER_NOT_FOUND);
+    const earlyDenial = this.accountDenial(snapshot, new Date());
+    if (earlyDenial) return earlyDenial;
+    if (currentFailureCount(snapshot, new Date()) >= CAPTCHA_ATTEMPT_THRESHOLD && !command.captchaProof) {
+      return denied(LoginFailureReason.CAPTCHA_REQUIRED, '', true);
     }
 
-    if (!user.verified) {
-      this.logger.warn(`Login failed: userId=${user.id} email=${email} reason=user_not_verified`);
-      return {
-        ...NO_TOKENS,
-        success: false,
-        failureReason: LoginFailureReason.NOT_VERIFIED,
-        lockedUntil: '',
-        requiresCaptcha: false,
-      };
-    }
+    // Argon2/legacy rehash never holds a PostgreSQL transaction or row lock.
+    const passwordValid =
+      !!snapshot.password && (await this.passwords.verifyPassword(snapshot.password, command.password));
+    const replacementHash =
+      passwordValid && snapshot.password && this.passwords.needsRehash(snapshot.password)
+        ? await this.passwords.hashPassword(command.password)
+        : undefined;
 
-    if (user.blocked) {
-      this.logger.warn(`Login failed: userId=${user.id} email=${email} reason=user_blocked`);
-      return {
-        ...NO_TOKENS,
-        success: false,
-        failureReason: LoginFailureReason.BLOCKED,
-        lockedUntil: '',
-        requiresCaptcha: false,
-      };
-    }
+    const result = await this.state.withUserTransaction<LoginTransition>(snapshot.id, async (transaction) => {
+      const current = transaction.user;
+      if (!current) return { response: denied(LoginFailureReason.USER_NOT_FOUND) };
+      const now = new Date();
+      const policyDenial = this.accountDenial(current, now);
+      if (policyDenial) return { response: policyDenial };
+      if (!sameCredentialSnapshot(current, snapshot)) {
+        return { response: denied(LoginFailureReason.INVALID_CREDENTIALS) };
+      }
 
-    if (user.lockedUntil && user.lockedUntil.getTime() > Date.now()) {
-      this.logger.warn(
-        `Login rejected: userId=${user.id} email=${email} reason=account_locked lockedUntil=${user.lockedUntil.toISOString()}`,
-      );
-      return {
-        ...NO_TOKENS,
-        success: false,
-        failureReason: LoginFailureReason.ACCOUNT_LOCKED,
-        lockedUntil: user.lockedUntil.toISOString(),
-        requiresCaptcha: false,
-      };
-    }
+      const failures = currentFailureCount(current, now);
+      if (failures >= CAPTCHA_ATTEMPT_THRESHOLD || command.captchaProof) {
+        const accepted =
+          !!command.captchaProof &&
+          (await transaction.consumeLoginProof(
+            digestAuthToken(command.captchaProof),
+            hashCaptchaSubject(this.captchaPepper, current.email),
+            now,
+          ));
+        if (!accepted) return { response: denied(LoginFailureReason.CAPTCHA_REQUIRED, '', true) };
+      }
 
-    if (!user.password) {
-      this.logger.warn(`Login failed: userId=${user.id} email=${email} reason=password_not_configured`);
-      return this.rejectInvalidCredentials(user, email);
-    }
+      if (!passwordValid) {
+        const attempts = failures + 1;
+        const until = attempts >= LOCK_ATTEMPT_THRESHOLD ? new Date(now.getTime() + LOCK_DURATION_MS) : null;
+        await transaction.updateUser({
+          failedLoginAttempts: attempts,
+          failedLoginWindowStartedAt: failures ? current.failedLoginWindowStartedAt : now,
+          lockedUntil: until,
+        });
+        return {
+          response: denied(LoginFailureReason.INVALID_CREDENTIALS, '', attempts >= CAPTCHA_ATTEMPT_THRESHOLD),
+          ...(until ? { lockNotice: { user: current, until } } : {}),
+        };
+      }
 
-    const valid = await this.passwordService.verifyPassword(user.password, password);
-    if (!valid) {
-      return this.rejectInvalidCredentials(user, email);
-    }
-
-    // Smooth migration: rehash legacy passwords to Argon2id
-    if (this.passwordService.needsRehash(user.password)) {
-      const newHash = await this.passwordService.hashPassword(password);
-      await this.userRepository.update(user.id, { password: newHash });
-      this.logger.debug(`Migrated password hash for user "${email}" from HMAC-SHA256 to Argon2id`);
-    }
-
-    if (user.failedLoginAttempts || user.lockedUntil || user.failedLoginWindowStartedAt) {
-      await this.userRepository.update(user.id, {
+      const sessionId = randomUUID();
+      const expiresAt = this.issuer.sessionDeadline(now);
+      const tokens = this.issuer.issueTokens(credentialsFor(current, sessionId), expiresAt, now);
+      await transaction.updateUser({
+        ...(replacementHash ? { password: replacementHash } : {}),
         failedLoginAttempts: 0,
         failedLoginWindowStartedAt: null,
         lockedUntil: null,
       });
-    }
-
-    const [accessToken, { token: refreshToken, expiresAt }] = await Promise.all([
-      this.tokenIssuer.generateAccessToken({
-        userId: user.id,
-        roleId: user.roleId,
-        roleType: user.roleType,
-        language: user.language,
-        tokenVersion: user.tokenVersion,
-      }),
-      this.tokenIssuer.generateRefreshToken({
-        userId: user.id,
-        roleId: user.roleId,
-        roleType: user.roleType,
-        language: user.language,
-        tokenVersion: user.tokenVersion,
-      }),
-    ]);
-    await this.refreshTokenRepository.create({
-      userId: user.id,
-      refreshToken,
-      expiresAt,
-      fingerprint: command.requestIp || 'unknown',
-      userAgent: command.userAgent || 'unknown',
-    });
-    const csrfToken = this.tokenIssuer.generateCsrfToken();
-
-    this.logger.log(`Login succeeded: userId=${user.id} email=${user.email}`);
-
-    return {
-      success: true,
-      accessToken,
-      refreshToken,
-      csrfToken,
-      userId: user.id,
-      email: user.email,
-      failureReason: '',
-      lockedUntil: '',
-      requiresCaptcha: false,
-    };
-  }
-
-  private async rejectInvalidCredentials(user: AuthUser, email: string): Promise<LoginResponse> {
-    const now = new Date();
-    const failedLoginWindowStartedAt = this.resolveFailedLoginWindowStart(user.failedLoginWindowStartedAt, now);
-    const failedLoginAttempts =
-      failedLoginWindowStartedAt === user.failedLoginWindowStartedAt ? (user.failedLoginAttempts ?? 0) + 1 : 1;
-    const shouldLock = failedLoginAttempts >= LOCK_ATTEMPT_THRESHOLD;
-    const lockedUntil = shouldLock ? new Date(now.getTime() + LOCK_DURATION_MS) : null;
-
-    await this.userRepository.update(user.id, {
-      failedLoginAttempts,
-      failedLoginWindowStartedAt,
-      lockedUntil,
-    });
-
-    if (shouldLock && lockedUntil) {
-      this.logger.warn(
-        `Login failed and account locked: userId=${user.id} email=${email} failedLoginAttempts=${failedLoginAttempts} lockedUntil=${lockedUntil.toISOString()}`,
-      );
-      await this.queueAccountLockedEmail(user, lockedUntil);
-    } else {
-      this.logger.warn(
-        `Login failed: userId=${user.id} email=${email} failedLoginAttempts=${failedLoginAttempts} failedLoginWindowStartedAt=${failedLoginWindowStartedAt.toISOString()}`,
-      );
-    }
-
-    return {
-      ...NO_TOKENS,
-      success: false,
-      failureReason: LoginFailureReason.INVALID_CREDENTIALS,
-      lockedUntil: '',
-      requiresCaptcha: failedLoginAttempts >= CAPTCHA_ATTEMPT_THRESHOLD,
-    };
-  }
-
-  private resolveFailedLoginWindowStart(currentWindowStartedAt: Date | null | undefined, now: Date): Date {
-    if (!currentWindowStartedAt) return now;
-    const windowAgeMs = now.getTime() - currentWindowStartedAt.getTime();
-    return windowAgeMs > FAILED_LOGIN_WINDOW_MS ? now : currentWindowStartedAt;
-  }
-
-  private async queueAccountLockedEmail(user: AuthUser, lockedUntil: Date): Promise<void> {
-    try {
-      await this.mailProducer.queueMail({
-        to: user.email,
-        subject: 'Security alert: account temporarily locked',
-        template: 'notification',
-        context: {
-          title: 'Account temporarily locked',
-          message:
-            'We detected too many failed login attempts for your account. Login has been temporarily locked for security reasons.',
-          lockedUntil: lockedUntil.toISOString(),
-        },
+      await transaction.createSession({
+        id: sessionId,
+        userId: current.id,
+        tokenVersion: current.tokenVersion,
+        createdAt: now,
+        expiresAt,
+        revokedAt: null,
       });
-      this.logger.log(`Account lock email queued: userId=${user.id} email=${user.email}`);
-    } catch (error) {
-      this.logger.error(
-        `Failed to queue account lock email: userId=${user.id} email=${user.email} error=${(error as Error).message}`,
-      );
+      await transaction.createRefresh({
+        userId: current.id,
+        sessionId,
+        tokenDigest: digestAuthToken(tokens.refreshToken),
+        expiresAt: tokens.refreshExpiresAt,
+        consumedAt: null,
+        isRevoked: false,
+        fingerprint: command.requestIp || 'unknown',
+        userAgent: command.userAgent || 'unknown',
+      });
+      return {
+        response: {
+          success: true,
+          accessToken: tokens.accessToken,
+          refreshToken: tokens.refreshToken,
+          csrfToken: '',
+          userId: current.id,
+          email: current.email,
+          failureReason: '',
+          lockedUntil: '',
+          requiresCaptcha: false,
+        },
+      };
+    });
+
+    if (result.lockNotice) {
+      try {
+        await this.mail.queueMail({
+          to: result.lockNotice.user.email,
+          subject: 'Security alert: account temporarily locked',
+          template: 'notification',
+          context: {
+            title: 'Account temporarily locked',
+            message: 'Too many failed login attempts. Login has been temporarily locked for security reasons.',
+            lockedUntil: result.lockNotice.until.toISOString(),
+          },
+        });
+      } catch {
+        this.logger.error('AUTH_LOCK_NOTICE_ENQUEUE_FAILED');
+      }
     }
+    return result.response;
+  }
+
+  private accountDenial(user: AuthUser, now: Date): LoginResponse | null {
+    if (!user.verified) return denied(LoginFailureReason.NOT_VERIFIED);
+    if (user.blocked) return denied(LoginFailureReason.BLOCKED);
+    if (user.lockedUntil && user.lockedUntil.getTime() > now.getTime()) {
+      return denied(LoginFailureReason.ACCOUNT_LOCKED, user.lockedUntil.toISOString());
+    }
+    return activeAccount(user) ? null : denied(LoginFailureReason.INVALID_CREDENTIALS);
   }
 }

@@ -22,6 +22,7 @@ import { IUserRole } from '../../../domain/interfaces';
 
 type UserRow = typeof userTable.$inferSelect;
 type UserRoleRow = typeof userRoleTable.$inferSelect;
+type Transaction = Parameters<Parameters<NodePgDatabase<typeof schema>['transaction']>[0]>[0];
 
 @Injectable()
 export class UserRepositoryDrizzle extends UserRepository {
@@ -217,39 +218,95 @@ export class UserRepositoryDrizzle extends UserRepository {
     return created;
   }
 
+  async findActiveSessionUser(userId: IdType, sessionId: string): Promise<User | null> {
+    const [row] = await this.db
+      .select({ user: userTable, role: userRoleTable })
+      .from(userTable)
+      .innerJoin(userRoleTable, eq(userTable.roleId, userRoleTable.id))
+      .innerJoin(
+        schema.authSession,
+        and(eq(schema.authSession.userId, userTable.id), eq(schema.authSession.id, sessionId)),
+      )
+      .where(
+        and(
+          eq(userTable.id, userId),
+          isNull(userTable.deletedAt),
+          eq(userTable.blocked, false),
+          eq(userTable.verified, true),
+          isNull(userRoleTable.deletedAt),
+          isNull(schema.authSession.revokedAt),
+          eq(schema.authSession.tokenVersion, userTable.tokenVersion),
+          sql`${schema.authSession.expiresAt} > now()`,
+        ),
+      )
+      .limit(1);
+    return row ? this.toUser(row.user, row.role) : null;
+  }
+
   async update(userId: IdType, update: UserUpdatePayload): Promise<UpdateAffected> {
     // eslint-disable-next-line @typescript-eslint/no-unused-vars
     const { role: _role, ...scalarUpdate } = update as UserUpdatePayload & { role?: unknown };
 
-    const rows = await this.db
-      .update(userTable)
-      .set(scalarUpdate as Partial<typeof userTable.$inferInsert>)
-      .where(eq(userTable.id, userId))
-      .returning({ id: userTable.id });
-
-    if (!rows.length) throw new NotFoundException('user.notFound');
-    return { affected: rows.length };
+    if (scalarUpdate.tokenVersion !== undefined) throw new BadRequestException('user.auth.credentialStateImmutable');
+    return this.db.transaction(async (tx) => {
+      const [current] = await tx
+        .select()
+        .from(userTable)
+        .where(and(eq(userTable.id, userId), isNull(userTable.deletedAt)))
+        .for('update');
+      if (!current) throw new NotFoundException('user.notFound');
+      const securityChanged = (['roleId', 'blocked', 'verified', 'password', 'email'] as const).some(
+        (key) => scalarUpdate[key] !== undefined && scalarUpdate[key] !== current[key],
+      );
+      await tx
+        .update(userTable)
+        .set({
+          ...(scalarUpdate as Partial<typeof userTable.$inferInsert>),
+          ...(securityChanged ? { tokenVersion: sql`${userTable.tokenVersion} + 1` } : {}),
+          updatedAt: new Date(),
+        })
+        .where(eq(userTable.id, userId));
+      if (securityChanged) await this.revokeSecurityState(tx, userId);
+      return { affected: 1 };
+    });
   }
 
   async incrementTokenVersion(userId: IdType): Promise<number> {
-    const [row] = await this.db
-      .update(userTable)
-      .set({ tokenVersion: sql`${userTable.tokenVersion} + 1` })
-      .where(eq(userTable.id, userId))
-      .returning({ tokenVersion: userTable.tokenVersion });
-
-    if (!row) throw new NotFoundException('user.notFound');
-    return row.tokenVersion;
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(userTable)
+        .set({ tokenVersion: sql`${userTable.tokenVersion} + 1` })
+        .where(and(eq(userTable.id, userId), isNull(userTable.deletedAt)))
+        .returning({ tokenVersion: userTable.tokenVersion });
+      if (!row) throw new NotFoundException('user.notFound');
+      await this.revokeSecurityState(tx, userId);
+      return row.tokenVersion;
+    });
   }
 
   async delete(id: IdType): Promise<UpdateAffected> {
-    const rows = await this.db
-      .update(userTable)
-      .set({ deletedAt: new Date() })
-      .where(and(eq(userTable.id, id), isNull(userTable.deletedAt)))
-      .returning({ id: userTable.id });
+    return this.db.transaction(async (tx) => {
+      const rows = await tx
+        .update(userTable)
+        .set({ deletedAt: new Date(), tokenVersion: sql`${userTable.tokenVersion} + 1` })
+        .where(and(eq(userTable.id, id), isNull(userTable.deletedAt)))
+        .returning({ id: userTable.id });
+      if (rows.length) await this.revokeSecurityState(tx, id);
+      return { affected: rows.length };
+    });
+  }
 
-    return { affected: rows.length };
+  private async revokeSecurityState(tx: Transaction, userId: string): Promise<void> {
+    const now = new Date();
+    await tx
+      .update(schema.authSession)
+      .set({ revokedAt: now })
+      .where(and(eq(schema.authSession.userId, userId), isNull(schema.authSession.revokedAt)));
+    await tx.update(schema.refresh).set({ isRevoked: true }).where(eq(schema.refresh.userId, userId));
+    await tx
+      .update(schema.passwordResetToken)
+      .set({ revokedAt: now })
+      .where(and(eq(schema.passwordResetToken.userId, userId), isNull(schema.passwordResetToken.revokedAt)));
   }
 
   async existsByEmail(email: string): Promise<boolean> {
