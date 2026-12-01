@@ -63,7 +63,7 @@ async function main() {
       assert.equal(typeof JSON.parse(readFileSync(dictionary, 'utf8')), 'object');
     }
   }
-  for (const template of ['welcome', 'notification']) {
+  for (const template of ['welcome', 'notification', 'reset-password', 'magic-link-login']) {
     const file = requireFile(join(backendSource, 'options', 'templates', `${template}.hbs`));
     assert.equal(typeof handlebars.precompile(readFileSync(file, 'utf8')), 'string');
   }

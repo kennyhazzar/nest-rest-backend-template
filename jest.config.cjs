@@ -2,13 +2,18 @@ const { pathsToModuleNameMapper } = require('ts-jest');
 const { compilerOptions } = require('./tsconfig.json');
 module.exports = {
   preset: 'ts-jest',
-  testEnvironment: 'node',
+  testEnvironment: '<rootDir>/test/setup/native-plugins.environment.cjs',
   testTimeout: 30000,
   verbose: true,
   rootDir: './',
   moduleFileExtensions: ['ts', 'mts', 'cts', 'tsx', 'js', 'mjs', 'cjs', 'jsx', 'json'],
   extensionsToTreatAsEsm: ['.mts'],
-  moduleNameMapper: pathsToModuleNameMapper(compilerOptions.paths, { prefix: '<rootDir>/' }),
+  moduleNameMapper: {
+    ...pathsToModuleNameMapper(compilerOptions.paths, { prefix: '<rootDir>/' }),
+    // Node 22 loads these real plugins natively; Jest's VM cannot require their ESM dependencies.
+    '^@fastify/static$': '<rootDir>/test/setup/native-static.cjs',
+    '^@fastify/middie$': '<rootDir>/test/setup/native-middie.cjs',
+  },
   transform: {
     '^.+\\.[cm]?[tj]sx?$': ['ts-jest', { tsconfig: 'tsconfig.test.json', diagnostics: true }],
   },

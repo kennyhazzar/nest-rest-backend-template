@@ -3,13 +3,13 @@ import { BadRequestException } from '@nestjs/common';
 
 import { Mail, MailRepository } from '../../domain';
 import { SendMailCommand } from '../commands/send-mail.command';
-import { MailService } from '../../infrastructure/services/mail.service';
+import { MailQueue } from '../ports/mail-queue';
 
 @CommandHandler(SendMailCommand)
 export class SendMailHandler implements ICommandHandler<SendMailCommand> {
   constructor(
     private readonly mailRepository: MailRepository,
-    private readonly mailService: MailService,
+    private readonly mailService: MailQueue,
   ) {}
 
   async execute(command: SendMailCommand): Promise<string> {

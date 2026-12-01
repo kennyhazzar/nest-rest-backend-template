@@ -6,7 +6,7 @@ import { randomUUID } from 'node:crypto';
 import { MagicLinkRequestCommand } from '../commands/magic-link-request.command';
 import { MagicLinkTokenRepository } from '../../domain/repositories/magic-link-token.repository';
 import { MagicLinkToken } from '../../domain/entities/magic-link-token.entity';
-import { MailService } from '@/modules/mail/infrastructure/services/mail.service';
+import { MailQueue } from '@/modules/mail/application/ports/mail-queue';
 import { MailRepository } from '@/modules/mail/domain/repositories/mail.repository';
 import { Mail, MailTemplateType } from '@/modules/mail/domain';
 
@@ -21,7 +21,7 @@ export class MagicLinkRequestHandler implements ICommandHandler<MagicLinkRequest
   constructor(
     private readonly magicLinkTokenRepository: MagicLinkTokenRepository,
     private readonly mailRepository: MailRepository,
-    private readonly mailService: MailService,
+    private readonly mailService: MailQueue,
     private readonly configService: ConfigService,
   ) {}
 

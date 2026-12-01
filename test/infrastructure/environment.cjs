@@ -238,6 +238,7 @@ async function createEnvironment(tier) {
     'TEST_DATABASE_URL',
     'TEST_PROOF_FILE',
     'TEST_RUN_ID',
+    'TEST_MAILPIT_HTTP_URL',
     'TEST_REDIS_URL',
   ];
   for (const key of environmentKeys) previous[key] = process.env[key];
@@ -493,6 +494,7 @@ async function createEnvironment(tier) {
       TEST_RUN_ID: runId,
       TEST_DATABASE_URL: `postgresql://${user}:${password}@127.0.0.1:${dsn.port}/${database}`,
       TEST_REDIS_URL: `redis://:${redisPassword}@127.0.0.1:${redisContainer.ports['6379']}/2`,
+      TEST_MAILPIT_HTTP_URL: tier === 'integration' ? '' : `http://127.0.0.1:${containers.mailpit.ports['8025']}`,
     };
     for (const key of environmentKeys) process.env[key] = env[key];
     environmentChanged = true;

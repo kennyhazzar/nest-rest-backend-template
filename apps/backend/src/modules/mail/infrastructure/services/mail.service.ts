@@ -1,24 +1,24 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { InjectQueue } from '@nestjs/bullmq';
 import { Queue } from 'bullmq';
-import { MailerService } from '@nestjs-modules/mailer';
-import * as Handlebars from 'handlebars';
-import { readFileSync } from 'fs';
-import { join } from 'path';
-
 import { Mail, MailStatus } from '../../domain';
-import { MailRepository, TemplateRepository } from '../../domain/repositories';
+import { MailRepository } from '../../domain/repositories';
+import { EmailProvider, EmailSubmissionError } from '../../application/ports/email-provider';
+import { EmailTemplateError, EmailTemplateRenderer } from '../../application/ports/email-template-renderer';
+import { MailQueue } from '../../application/ports/mail-queue';
 
 @Injectable()
-export class MailService {
+export class MailService extends MailQueue {
   private readonly logger = new Logger(MailService.name);
 
   constructor(
     @InjectQueue('mail') private readonly mailQueue: Queue,
-    private readonly mailerService: MailerService,
+    private readonly emailProvider: EmailProvider,
     private readonly mailRepository: MailRepository,
-    private readonly templateRepository: TemplateRepository,
-  ) {}
+    private readonly templateRenderer: EmailTemplateRenderer,
+  ) {
+    super();
+  }
 
   async addToQueue(mail: Mail): Promise<void> {
     await this.mailQueue.add('send-mail', {
@@ -35,60 +35,39 @@ export class MailService {
     to: string,
     subject: string,
     template: string,
-    context: Record<string, any>,
+    context: Record<string, unknown>,
   ): Promise<void> {
     try {
-      // Получаем шаблон из базы данных
-      const templateEntity = await this.templateRepository.findByName(template);
-
-      if (!templateEntity) {
-        throw new Error('mail.templateNotFound');
-      }
-
-      if (!templateEntity.isActive) {
-        throw new Error('mail.templateInactive');
-      }
-
-      // Используем subject из шаблона, если не задан
-      const finalSubject = subject || templateEntity.subject;
-
-      // Компилируем шаблон: если есть content в БД - используем его, иначе читаем из .hbs файла
-      let templateContent: string;
-      if (templateEntity.content) {
-        templateContent = templateEntity.content;
-      } else {
-        // Читаем .hbs файл из options/templates
-        const templatePath = join(__dirname, '../../../../options/templates', `${template}.hbs`);
-        try {
-          templateContent = readFileSync(templatePath, 'utf-8');
-        } catch {
-          throw new Error('mail.templateFileNotFound');
-        }
-      }
-
-      const compiledTemplate = Handlebars.compile(templateContent);
-      const html = compiledTemplate(context);
-
-      await this.mailerService.sendMail({
-        to,
-        subject: finalSubject,
-        html,
+      const rendered = await this.templateRenderer.render({ identifier: template, variables: context });
+      const result = await this.emailProvider.send({
+        to: [{ address: to }],
+        subject: subject || rendered.subject,
+        html: rendered.html,
+        correlationId: mailId,
+        templateIdentifier: template,
       });
-
-      // Обновляем статус на отправлено
+      if (result.outcome !== 'accepted' || result.rejected.length) throw new EmailSubmissionError(result);
+      // SENT means accepted by the transport, with delivery still unconfirmed.
       await this.mailRepository.update(mailId, {
         status: MailStatus.SENT,
         sentAt: new Date(),
       });
     } catch (error) {
-      // Обновляем статус на неудачно
-      const mail = await this.mailRepository.findById(mailId);
-      await this.mailRepository.update(mailId, {
-        status: MailStatus.FAILED,
-        attempts: (mail?.attempts || 0) + 1,
-        errorMessage: error instanceof Error ? error.message : 'Unknown error',
-      });
-      throw error;
+      const safeError =
+        error instanceof EmailSubmissionError || error instanceof EmailTemplateError
+          ? error
+          : new Error('email.processing_failed');
+      try {
+        const mail = await this.mailRepository.findById(mailId);
+        await this.mailRepository.update(mailId, {
+          status: MailStatus.FAILED,
+          attempts: (mail?.attempts || 0) + 1,
+          errorMessage: safeError.message,
+        });
+      } catch {
+        this.logger.error({ event: 'email.failure_persistence_failed' });
+      }
+      throw safeError;
     }
   }
 

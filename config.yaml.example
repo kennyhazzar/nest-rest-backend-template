@@ -101,14 +101,19 @@ auth:
       maxAge: 604800000 # 7 days (604800000ms)
 
 
-# Optional: Uncomment to enable email
-# mailer:
-#   host: smtp.example.com
-#   port: 465
-#   secure: true
-#   user: user@example.com
-#   pass: password
-#   from: noreply@example.com
+# Required mail provider. Local Mailpit uses no SMTP credentials.
+# For a real relay, set paired user/pass from required environment substitutions.
+mailer:
+  provider: smtp
+  host: 127.0.0.1
+  port: 1025
+  secure: false
+  requireTLS: false
+  from: noreply@example.test
+  connectionTimeoutMs: 5000
+  greetingTimeoutMs: 5000
+  socketTimeoutMs: 5000
+  sendTimeoutMs: 10000
 
 # Optional: Uncomment to enable S3 storage
 # s3:

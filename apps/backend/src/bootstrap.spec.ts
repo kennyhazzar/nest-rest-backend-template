@@ -35,6 +35,7 @@ class BootstrapProbeController {
 
 describe('Shared backend HTTP configuration', () => {
   let app: NestFastifyApplication;
+  let shutdownHooks: jest.SpyInstance;
 
   beforeAll(async () => {
     const config = new ConfigService({
@@ -49,6 +50,7 @@ describe('Shared backend HTTP configuration', () => {
       providers: [I18nService, { provide: ConfigService, useValue: config }, { provide: Logger, useValue: logger }],
     }).compile();
     app = module.createNestApplication<NestFastifyApplication>(createBackendAdapter());
+    shutdownHooks = jest.spyOn(app, 'enableShutdownHooks');
     await configureBackendApplication(app);
     await app.init();
     await app.getHttpAdapter().getInstance().ready();
@@ -56,6 +58,10 @@ describe('Shared backend HTTP configuration', () => {
 
   afterAll(async () => {
     await app?.close();
+  });
+
+  it('registers production signal shutdown hooks for owned transport cleanup', () => {
+    expect(shutdownHooks).toHaveBeenCalledWith(['SIGINT', 'SIGTERM']);
   });
 
   it('uses the prefix, response envelope, cookie parsing and language pipeline', async () => {

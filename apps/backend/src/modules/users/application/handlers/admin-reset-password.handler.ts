@@ -6,7 +6,7 @@ import { ConfigService } from '@nestjs/config';
 import { UserRepository } from '../../domain/repositories/user.repository';
 import { PasswordResetTokenRepository } from '../../domain/repositories/password-reset-token.repository';
 import { PasswordResetToken } from '../../domain/entities/password-reset-token.entity';
-import { MailService } from '@/modules/mail/infrastructure/services/mail.service';
+import { MailQueue } from '@/modules/mail/application/ports/mail-queue';
 import { MailRepository } from '@/modules/mail/domain/repositories/mail.repository';
 import { Mail, MailTemplateType } from '@/modules/mail/domain';
 import { AdminResetPasswordCommand } from '../commands/admin-reset-password.command';
@@ -20,7 +20,7 @@ export class AdminResetPasswordHandler implements ICommandHandler<AdminResetPass
     private readonly userRepository: UserRepository,
     private readonly resetTokenRepository: PasswordResetTokenRepository,
     private readonly mailRepository: MailRepository,
-    private readonly mailService: MailService,
+    private readonly mailService: MailQueue,
     private readonly configService: ConfigService,
     private readonly eventBus: EventBus,
   ) {}

@@ -87,12 +87,13 @@ cors:
   credentials: true
 
 mailer:
+  provider: smtp
   host: mailpit
   port: 1025
   secure: false
-  user: local
-  pass: local
+  requireTLS: false
   from: noreply@example.local
+  sendTimeoutMs: 10000
 
 s3:
   accessKey: ${MINIO_ROOT_USER:?MINIO_ROOT_USER is required}

@@ -1,6 +1,6 @@
 # Nest REST Backend Template
 
-Production-ready NestJS REST API template. Feature-module architecture with light DDD layering, CQRS command/query/event buses, RBAC via CASL, cookie/JWT hybrid authentication, and a YAML-first configuration system — built to be cloned and extended, not just demoed.
+NestJS REST API template. Feature-module architecture with light DDD layering, CQRS command/query/event buses, RBAC via CASL, cookie/JWT hybrid authentication, and a YAML-first configuration system — built to be cloned and extended. The M1/M1.1 dependency and mail work does not complete the remaining authentication, delivery and infrastructure modernization milestones.
 
 ## Table of contents
 
@@ -17,6 +17,7 @@ Production-ready NestJS REST API template. Feature-module architecture with ligh
 - [Observability](#observability)
 - [Database & migrations](#database--migrations)
 - [Testing](#testing)
+- [Quality gates](#quality-gates)
 - [Deployment](#deployment)
 - [Dependencies](#dependencies)
 - [Roadmap](#roadmap)
@@ -30,7 +31,7 @@ Production-ready NestJS REST API template. Feature-module architecture with ligh
 - Cookie-based JWT auth (access + refresh), CSRF double-submit protection, brute-force lockout, passwordless magic-link login, password reset/change
 - i18n-aware error responses and validation messages (`ru`/`en`)
 - File storage via any S3-compatible backend (MinIO locally)
-- Mail delivery via Handlebars templates + BullMQ queue, with retry
+- Mail submission via independent SMTP and Handlebars/MJML ports + BullMQ queue, with explicit retry
 - In-app notifications, dispatched asynchronously
 - Custom captcha module: SVG generation, Redis-backed pre-generated pool, admin authoring UI endpoints
 - Admin module: dashboard stats, access-log audit trail, system settings
@@ -49,7 +50,7 @@ Production-ready NestJS REST API template. Feature-module architecture with ligh
 | Authorization       | `@casl/ability` (RBAC, permission-based)                            |
 | Queues              | BullMQ over Redis (`@nestjs/bullmq`)                                |
 | Object storage      | S3-compatible (`nestjs-s3`, `@aws-sdk/client-s3`) — MinIO locally    |
-| Mail                | `@nestjs-modules/mailer` + Handlebars templates                     |
+| Mail                | Own `EmailProvider` + Nodemailer 10 SMTP; separate Handlebars/MJML renderer |
 | Logging             | `nestjs-pino` (Pino), optional Graylog/Elasticsearch transports     |
 | Config              | `@nestjs/config` + custom YAML loader with `${VAR}` env substitution |
 | Validation          | `class-validator` / `class-transformer`                             |
@@ -138,21 +139,33 @@ docker/                       # docker-compose.yaml, both Dockerfiles, .env.exam
 test/                         # e2e harness, integration tests, shared setup
 config.yaml.example           # documented local config template
 config.production.yaml.example
-config.test.yaml              # used by unit/integration/e2e test runs
+config.test.yaml.example      # reference; the disposable runner generates the actual test config
 ```
 
 ## Quick start
 
-Requirements: Node `^22.17` or `^24`, pnpm (via Corepack — `corepack enable`), Docker.
+The pinned M1/M1.1 baseline uses **Node.js 22.23.5** from `.nvmrc` and **pnpm 11.29.0** with integrity pinned in `package.json#packageManager`. Use Docker Desktop with its Linux Engine, or Docker Engine on Linux, for infrastructure tests and the development stack. Other Node versions allowed by `engines` are not the pinned CI baseline.
 
 ```bash
-pnpm install
-copy docker\.env.example docker\.env      # cp on macOS/Linux
-pnpm docker                                # postgres, redis, minio, mailpit, backend
-pnpm drizzle:migrate                       # apply SQL migrations
+corepack enable
+corepack install
+pnpm install --frozen-lockfile
+pnpm check
 ```
 
-The API is now at `http://localhost:3000/api/v1`, Swagger UI at `http://localhost:3000/api/docs`.
+The install runs approved native build scripts. Hooks are not installed: no Husky hooks are configured. A stale installation fails before package scripts run; explicitly repeat the frozen install after an intentional manifest/workspace change.
+
+To start the persistent development stack:
+
+```bash
+cp docker/.env.example docker/.env
+# Edit docker/.env and replace the example credentials before starting the stack.
+pnpm docker
+```
+
+`cp` also works in PowerShell; `Copy-Item docker/.env.example docker/.env` is its explicit equivalent. Keep local secrets untracked. Compose starts PostgreSQL, Redis, MinIO, Mailpit, auth-service and backend. The backend container applies SQL migrations before listening; there is no additional host migration step for this flow.
+
+The API is at `http://localhost:3000/api/v1`, Swagger UI at `http://localhost:3000/api/docs`. This persistent development stack is separate from the disposable test environment.
 
 **On first boot the app self-seeds** (see `modules/migration/migration.module.ts`, runs in `onModuleInit`):
 
@@ -160,15 +173,19 @@ The API is now at `http://localhost:3000/api/v1`, Swagger UI at `http://localhos
 - One admin user, built from `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `docker/.env` — password must satisfy `isStrongPassword` (8+ chars, upper/lower/number/symbol) or boot fails
 - Default notification and mail templates
 
-Re-running seeding is idempotent — it only inserts when the corresponding table is empty.
+Startup performs the existing role/admin/template seed checks. Permission seeding still compares the row count and may reset permissions when it differs; transactional migration/seeding changes remain a later modernization task. `NODE_ENV=test` no longer triggers database cleanup during application bootstrap.
 
 For a bare-metal (non-Docker) dev loop:
 
 ```bash
-copy config.yaml.example config.yaml   # edit DB/Redis connection to point at local services
+cp config.yaml.example config.yaml
+# Configure dedicated development services and required environment values.
 pnpm drizzle:migrate
-pnpm start:dev
+pnpm start:auth-service:dev            # terminal 1
+pnpm start:dev                         # terminal 2
 ```
+
+Provide the required variables through the shell or a local `.env` file used by both the migration script and application. The test runner described below provisions its own services and does not reuse this configuration.
 
 ## Configuration
 
@@ -184,7 +201,7 @@ Which file loads is controlled by `CONFIG_FILE` (defaults to `config.yaml`, or `
 | ---------------------------------- | ---------------------------------------------------------------- |
 | `config.yaml.example`               | Documented template — copy to `config.yaml` for local, non-Docker dev |
 | `config.production.yaml.example`    | Documented template for a production deployment                  |
-| `config.test.yaml`                  | Fixed config for unit/integration/e2e test runs (checked in)     |
+| `config.test.yaml.example`          | Reference only; actual disposable configuration is generated outside the repository |
 | `docker/config.docker.yaml`         | Mounted into the `backend` container by `docker-compose.yaml`    |
 | `docker/.env.example`               | Secrets/ports consumed by `docker-compose.yaml` and `config.docker.yaml` |
 
@@ -201,7 +218,7 @@ Key top-level config sections (see `config.yaml.example` for the full annotated 
 | `admin`     | bootstrap admin email/password                                            |
 | `swagger`   | enable + optional Basic Auth in front of `/api/docs`                      |
 | `s3`        | object storage credentials/endpoint (optional — file uploads no-op without it) |
-| `mailer`    | SMTP credentials (optional — mail sending no-ops without it)              |
+| `mailer`    | Required SMTP provider configuration; invalid/missing values fail at boot |
 | `throttle`  | global rate-limit window/limit                                            |
 | `graylog`   | optional GELF log shipping                                                |
 | `kibana`    | optional Elasticsearch log shipping (via `pino-elasticsearch`)            |
@@ -241,9 +258,49 @@ Files are versioned (`file_version`), streamed through the backend rather than r
 
 ### Mail
 
-**No HTTP controller** — it's an internal service used by other modules (auth flows, notifications) via `CommandBus`. Templates are Handlebars, stored in Postgres (not the filesystem) and seeded at boot from `mail/infrastructure/services/template-seed.service.ts`. Sending is asynchronous via a BullMQ `mail` queue (`mail.processor.ts`), with delivery status tracked per message and up to 5 retry attempts on failure.
+**No HTTP controller** — existing business callers use `SendMailCommand` or the `MailQueue` application port. Both backend and auth-service retain the BullMQ queue `mail`, job `send-mail` and payload `{mailId,to,subject,template,context}`. The backend worker renders the template and submits it through `EmailProvider`; auth-service continues to create/enqueue reset and lockout mail without a transport SDK. Existing queued messages remain compatible. The queue/DB payload still has a single `to` string and templated HTML; the richer recipient/body/attachment capabilities below belong to the transport port, not new queue fields.
 
-The `mail_template` name enum already includes `oauth-first-login` and `oauth-account-linked` alongside the templates actually in use (`welcome`, `reset-password`, `magic-link-login`, …) — placeholders left for the third-party auth work in the [roadmap](#roadmap), not yet sent by any handler.
+`mail/application/ports/email-provider.ts` defines application-owned mailbox, body, attachment, correlation and outcome types. The infrastructure SMTP adapter is the only production owner of Nodemailer types and API calls. `@nestjs-modules/mailer` was removed because production already supplied rendered HTML and bypassed its template adapter; its unused template engines and preview dependencies added no required behavior. No HTTP provider SDK is installed. To use another provider, implement `EmailProvider`, bind it in `MailModule` and add its configuration validation and controlled fixture tests. Only `mailer.provider: smtp` is currently supported; selecting another name fails at boot.
+
+The direct SMTP port supports named From, multiple To, CC/BCC, Reply-To, HTML and/or plain text, in-memory byte attachments (including content IDs) and an optional safe correlation header. File/URL attachment sources, raw MIME and arbitrary transport options are excluded. Limits are 100 recipient/reply addresses, 10 attachments/10 MiB total, 1 MiB per body and a 500-character subject. Header controls and invalid addresses are rejected before I/O. SMTP has no idempotency guarantee: `capabilities.idempotency` is false and an `idempotencyKey` is explicitly rejected. A stable Message-ID or correlation header is not deduplication.
+
+Submission outcomes are deliberately separate:
+
+- `accepted` means the SMTP server acknowledged the message, with `delivery: unconfirmed`. Partial acceptance includes each rejected recipient and its temporary/permanent/unknown classification.
+- `rejected` distinguishes explicit temporary/permanent failures. No raw SMTP response or SDK error escapes the adapter.
+- `unknown` means a timeout, cancellation or lost response after dispatch may have occurred after acceptance. Retrying can duplicate the message.
+
+The existing DB enum is unchanged: `sent`/`sentAt` means complete transport acceptance, never confirmed delivery; `failed` records a safe `email.*` code for rejection, partial acceptance or an unknown outcome and increments attempts. Failures still propagate to queue callers. No automatic mail-job retry policy is configured. The existing `RetryFailedMailsCommand` can explicitly requeue failed rows while attempts are below five, including permanent/unknown failures; the operator must assess duplicate risk. The adapter performs one send and has no transparent retry. Durable recovery, selective recipient retries, outbox atomicity, delivery/bounce tracking and the existing notification `sent`-after-enqueue semantics remain M3 work.
+
+SMTP connection/greeting/socket timeouts default to 5 seconds and the overall send deadline to 10 seconds. Native per-message cancellation closes the owned connection; an already-aborted signal prevents dispatch. Shutdown hooks are enabled for SIGINT/SIGTERM: the adapter stops new work, aborts active sends, awaits their completion and closes its transport. TLS certificate validation stays enabled. Port 465 defaults to implicit TLS; production non-implicit SMTP defaults to required STARTTLS. Mailpit uses `secure: false`, `requireTLS: false` and needs no credentials. Raw SMTP logging is disabled, and submission logs contain only category/counts, with no addresses, subjects, bodies, reset links, credentials or provider message IDs.
+
+#### Local SMTP configuration
+
+The existing `mailer.*` keys remain supported. Minimal host-run Mailpit configuration is:
+
+```yaml
+mailer:
+  provider: smtp
+  host: 127.0.0.1
+  port: 1025
+  secure: false
+  requireTLS: false
+  from: noreply@example.test
+```
+
+Compose already provides `mailpit:1025` and its loopback web UI at `http://127.0.0.1:8025` (ports are configurable in `docker/.env.example`). For a real relay, configure `host`, `port`, `secure`, `requireTLS`, `from` and optional paired `user`/`pass`; use required environment substitutions for credentials. Optional positive integer timeout keys are `connectionTimeoutMs`, `greetingTimeoutMs`, `socketTimeoutMs`, `sendTimeoutMs` (50–120000 ms). Missing or invalid mail configuration fails at boot; it does not silently discard mail.
+
+#### Template development
+
+`EmailTemplateRenderer` is a separate application port. It loads an active `mail_template` record; nonempty DB `content` takes precedence, otherwise it reads the packaged `options/templates/<identifier>.hbs`. Callers pass an identifier, never a path. Identifiers use lowercase letters/digits and hyphens, beginning with a letter. The DB subject remains the existing fallback when the queued subject is empty; it is not interpolated by the transport.
+
+Packaged templates are `welcome`, `notification`, `reset-password` and `magic-link-login`. Reset/magic-link fallbacks previously were missing despite real producers; they now use the unchanged `resetUrl`/`loginUrl` and `expiryMinutes` payloads. Welcome requires `userName`, `appName`, `loginUrl`, `year`. Notification accepts the existing `title` plus `content`, or lockout `message`. The typed variable map is in `email-template-renderer.ts`; arbitrary DB template data is still validated at runtime. Contact/OAuth enum values have no packaged fallbacks or active producers added here: provide trusted DB content before using them, otherwise missing templates fail closed.
+
+Handlebars escapes variable values and rejects missing fields used directly in the template. Built-in `if`/`unless`/`each`/`with` are available; an absent optional field can be guarded with `#if`. Triple braces, partials/decorators, subexpressions, `log`, `lookup`, external helpers, prototype access, functions and getter-bearing context objects/arrays are rejected. The renderer does not log source or variables. Existing HTML templates retain their markup.
+
+For MJML, store Handlebars source beginning with `<mjml>` in DB content (or a trusted `.hbs` fallback); the renderer first expands Handlebars, then runs the real MJML HTML/CSS/SVG pipeline. `mj-include` is rejected and includes/config options are disabled. MJML 5.4.1 also loads CWD configuration during module import, so the renderer checks for `.mjmlconfig`/`.mjmlconfig.js` before its lazy import and fails closed if either exists or cannot be checked. Custom components/config files are unsupported. Server filesystem writers remain trusted: this guard is not isolation from someone who can replace application files concurrently.
+
+Template source is trusted admin/server content, not an arbitrary hostile-template sandbox. Context/source/output size and depth limits reduce accidental misuse; the post-render output cap does not enforce a hard CPU/heap execution budget for nested template loops. Supporting user-authored hostile templates would require separately designed resource isolation. Renderer unit tests need no SMTP. E2E tests verify real received Mailpit MIME/attachments and unchanged auth/notification queue flows; controlled loopback SMTP tests cover actual rejection, unknown outcomes, cancellation and connection cleanup. Runtime tokens/MIME from auth tests stay in memory and are never snapshotted.
 
 ### Notification
 
@@ -314,7 +371,7 @@ Three BullMQ queues, all backed by the same Redis instance (`redis.*` config):
 
 | Queue                | Producer                          | Consumer                                 |
 | --------------------- | ------------------------------------ | ------------------------------------------- |
-| `mail`                 | `MailService` (any module, via `SendMailCommand`) | `MailProcessor` — renders template, sends via SMTP, tracks status, retries up to 5x |
+| `mail`                 | `MailQueue` / `SendMailCommand`; auth-service producer | `MailProcessor` — renders and submits via SMTP; explicit failed-row retry below 5 attempts |
 | `notifications`        | `NotificationDispatchService`        | `NotificationDispatchProcessor` — fans out to enabled channels |
 | `captcha-generation`   | Admin "generate batch" endpoint      | `CaptchaGenerationProcessor` — pre-renders SVG challenges into the pool |
 
@@ -336,32 +393,101 @@ Schema is Drizzle, defined in `apps/backend/src/common/drizzle/schema/*.schema.t
 ```bash
 pnpm drizzle:generate     # diff schema/*.schema.ts against drizzle/migrations, write new SQL
 pnpm drizzle:migrate       # apply pending migrations (apps/backend/scripts/migrate.cjs)
-pnpm drizzle:migrate:test  # same, against config.test.yaml
 ```
 
 Migrations are plain SQL files under `drizzle/migrations/`, applied via a custom runner (not `drizzle-kit migrate`) that tracks applied hashes in `drizzle.__drizzle_migrations` — this runs automatically as the first step of the Docker image's container command (see [Deployment](#deployment)).
 
-> **Known drift**: `0000_initial.sql`/`0001_file_version_optional_s3_version.sql` are the only committed migrations, but the live schema (`schema/*.schema.ts`) has grown well beyond them (captcha_*, notification, mail, access_log, system_setting, role_permission, refresh, etc. — most of the schema isn't represented in a migration file). Running `pnpm drizzle:generate` against the current schema will surface this as one large diff. The tables already exist in real deployments, most likely applied via `drizzle-kit push` rather than a generated migration. Regenerating migrations to match the schema should be treated as a separate, deliberate task rather than a side effect of unrelated changes.
+The M0 integration suite applies both committed migrations to an empty disposable database, verifies the migration journal and representative tables (including captcha and mail), and checks repeat application. This replaces the outdated claim that these tables were absent from the migration files. Transactional migrations, concurrent migration owners and a full schema-drift check remain later modernization work.
 
 ## Testing
 
-Three independent Jest configs:
+Unit tests, infrastructure safety tests, integration tests and E2E have separate scopes. Standard commands use portable discovery on Windows and Linux; an empty required Jest tier fails.
 
 ```bash
-pnpm test / test:unit       # colocated *.spec.ts next to source, mocked repositories — no DB/HTTP
-pnpm test:unit:cov          # same, with coverage
-pnpm test:integration       # NODE_ENV=test, real DB via config.test.yaml, --runInBand
-pnpm test:e2e                # full Nest app + Fastify + real DB, supertest agent
-pnpm test:all                # all three tiers in sequence
+pnpm test:unit             # colocated specs; no external services
+pnpm test:infrastructure   # ownership guard, native modules and coverage-policy regression tests
+pnpm test:integration      # owned disposable PostgreSQL + Redis and real migrations/repositories
+pnpm build:all             # both compiled apps and packaged runtime assets
+pnpm test:e2e              # builds both apps, then tests the real HTTP pipeline with disposable services
+pnpm test:docker           # build both images and run their compiled artifacts in disposable containers
+pnpm test:all              # unit, integration, then the build + E2E sequence
+pnpm test:coverage         # reporting + component regression gate
+pnpm test:coverage:strict  # separate 85% lines/branches objective; currently unmet
 ```
 
-Unit tests mock repository/service abstract classes directly (`jest.Mocked<T>`), following the pattern in `modules/users/application/handlers/*.spec.ts`. The e2e harness (`test/setup/app.ts`) boots the real `AppModule` once and reuses it across specs; currently only a health-check e2e spec exists (`test/e2e/app-health.e2e-spec.ts`) — most coverage today is at the unit level.
+Integration/E2E commands use `test/infrastructure/run.cjs`. Integration starts only PostgreSQL and Redis. E2E additionally starts MinIO and Mailpit, runs the compiled auth-service and initializes the real backend through `test/setup/app.ts`. Production and E2E share `apps/backend/src/bootstrap.ts`: Fastify options, cookies, multipart, CORS, Helmet, request IDs, API prefix, validation, interceptors, filters and Swagger.
 
-`test/integration/` has its own Jest config (`NODE_ENV=test`, real DB) but currently contains **no spec files**. `pnpm test:integration` — and therefore `pnpm test:all`, which chains it before `test:e2e` — fails with Jest's "No tests found, exiting with code 1" rather than passing trivially. Only one e2e spec exists. Both tiers are scaffolded but not populated; add a spec or pass `--passWithNoTests` before relying on `test:all` in CI.
+These test tiers apply migrations after proving database ownership. The old `drizzle:migrate:test` shortcut has been removed because it selected a configuration file without proving database ownership; no separate manual migration step is needed for tests.
 
-One behavior worth knowing before running tests against a shared database: `UserSeedService.seedIfEmpty()` **truncates `user`, `role_permission`, `user_role`, `refresh`** whenever `NODE_ENV=test`, then reseeds — never point `config.test.yaml` at a database you care about.
+Docker smoke also exports a scratch build context and checks that temporary private/env/config sentinels are absent while required sources, runtime assets and safe examples remain. The context probe creates no runtime container or image tag.
 
-`pnpm test:e2e`/`test:integration` connect to whatever `config.test.yaml` points at (`localhost:5432`/`localhost:6380` by default) — that is **not** the same Postgres/Redis the Docker Compose stack exposes (`docker/.env` commonly remaps those to different host ports, e.g. `5440`/`6390`). Point `config.test.yaml` at a real local Postgres/Redis (or temporarily re-map Compose's ports to match) before relying on these commands outside CI.
+Each run creates unique credentials/database names, a labelled Docker network and containers, and automatically assigned loopback ports. Configuration is generated as JSON (valid YAML) in a runner-owned OS temporary directory; `CONFIG_FILE` selects it. `config.test.yaml.example` documents the shape and contains no usable credentials. No copied `config.test.yaml` or user-provided secrets are needed for the canonical test commands.
+
+The runner issues `TEST_DATABASE_URL`, `TEST_REDIS_URL`, `TEST_RUN_ID` and `TEST_PROOF_FILE`, and creates a PostgreSQL nonce marker. Ownership checks verify their consistency with the actual Docker resources and require `CONFIG_FILE.database` to identify that same database before migrations/reset; E2E verifies ownership before importing/initializing AppModule. An unknown database, a mismatched proof or missing configuration is rejected. Setting `NODE_ENV=test` or choosing a database name containing `test` does not authorize cleanup.
+
+Normal completion, failures and handled SIGINT/SIGTERM run cleanup in `finally`, targeting only resources belonging to this run, including smoke-image tags. Interruption blocks new work and stops tracked child processes; in-flight Docker mutations finish before cleanup, so a build can delay cancellation up to its ten-minute timeout. A forced process/host termination or Docker daemon failure can prevent automatic cleanup. Existing Docker resources and the persistent development stack are not cleanup targets. Do not invoke `pnpm docker:down` for testing: that development command removes volumes/images. Startup and child commands have bounded timeouts; Docker/registry failures fail the test command.
+
+Readiness has an overall deadline and a maximum five-second attempt. Probe callbacks receive an AbortSignal; the owned Redis/PG/TCP/HTTP adapters cancel and close their I/O when that signal fires. A callback that ignores cancellation cannot have arbitrary external I/O cancelled by the wrapper. Docker resource-creating mutations are awaited separately before cleanup. E2E supervises its required auth-service until tests finish: unexpected exit or spawn failure fails the run and stops the test process; controlled teardown is expected.
+
+Test networks use Docker's configured automatic allocation first. Only automatic-pool exhaustion enables the default `198.18.0.0/15` fallback, selecting at most 16 distinct `/28` candidates. Set these variables in the shell or CI environment (not application YAML):
+
+| Variable | Meaning |
+| --- | --- |
+| `M0_TEST_NETWORK_CIDR` | Explicit allowed range; bypasses automatic allocation |
+| `M0_TEST_NETWORK_FALLBACK_CIDR` | Fallback range; default `198.18.0.0/15`, or `none` to disable fallback |
+
+Ranges must be canonical, network-aligned IPv4 `/8` through `/28`, wholly inside RFC1918 or `198.18.0.0/15`; a supplied `/28` permits one candidate. Docker still checks network overlap. Host/VPN routes are not inspected: choose a range approved for your environment. No daemon, routing or VPN configuration is changed, and existing networks are never removed to free a pool.
+
+Infrastructure failures generate safe structured records under `.tmp/ci-diagnostics/`. Container logs and arbitrary exception messages are never inputs to CI artifacts. The flat contract permits only these fields:
+
+| Field | Type and restriction |
+| --- | --- |
+| `version` | Literal integer `1` |
+| `timestamp` | Canonical UTC ISO timestamp, generated by the harness |
+| `tier` | `integration`, `e2e`, or `docker` |
+| `runId` | Generated `m0-` plus 20 hexadecimal digits, or `startup`; never the ownership nonce |
+| `service` | `runner`, `postgres`, `redis`, `minio`, `mailpit`, `auth-service`, or `backend` |
+| `operation` | Fixed harness phase from `OPERATIONS` in `test/infrastructure/diagnostics.cjs` |
+| `code` | Fixed technical category from `CODES`; unrecognized exceptions become `OPERATION_FAILED` |
+| `containerStatus`, `health` | Fixed Docker state/health enums, with `unknown` for unavailable values |
+| `exitCode` | Integer 0–255 or `null` |
+| `oomKilled` | Boolean or `null` |
+
+Unknown fields, arbitrary nested objects, free text, SQL/parameters, bodies, credentials, headers and cryptographic material are rejected or excluded. Exception messages, causes and Docker stderr are not serialized. Container collection requests only state/exit/health/OOM scalars, not Docker logs, environment or health-check output.
+
+Before upload, `node test/infrastructure/diagnostics.cjs prepare` validates **every** source entry (maximum 256 records, 4096 bytes each), rejects extra files/directories/links or malformed data, and creates a new canonical JSON-only snapshot in the runner's OS temporary directory. CI uploads only that exact validated directory after a successful preparer step with `ready=true`; missing/empty diagnostics skip upload, invalid diagnostics block it. Artifact names remain unique per tier/attempt and retention is seven days. A failed original check remains failed. The old `.tmp/infrastructure/` and `.tmp/docker-smoke-*` paths are not upload targets. Remote behavior still requires a real workflow run.
+
+Local raw diagnostics are a separate, explicitly authorized option. They are **disabled by default** and refused whenever `CI` is defined. Only after an explicit local request, set `M0_LOCAL_RAW_DIAGNOSTICS_DIR` to an existing absolute directory outside the repository; failure capture creates a new `m0-local-raw-*` child with `*.raw.log`. These files can contain secrets, are never copied by the CI preparer and must be handled locally. Production application logging is unchanged.
+
+`pnpm test:diagnostics:runtime` runs the real compiled Docker stack, verifies disposable DB ownership before injecting an INSERT failure, calls ForgotPassword RPC, and checks all source and prepared artifact files against the generated opaque token. The token stays in memory; evidence contains only its SHA256, match counts, safe state and file manifest. Each run creates a new `backend-m0v-fix-*` directory outside the repository (`M0_DIAGNOSTICS_EVIDENCE_ROOT`, default OS temp). The Docker CI tier runs this regression after its normal smoke test.
+
+### Coverage policy
+
+Coverage now includes backend, auth-service and shared libraries, including TS/MTS/CTS sources and auxiliary transports, reported separately in `coverage/components.json`, with HTML/LCOV and the JSON summary under `coverage/`. `pnpm test:coverage` checks the committed `test/coverage-baseline.json` per component and metric to prevent regression. It does not lower or claim achievement of the 85% target.
+
+`pnpm test:coverage:strict` keeps the strict **85% lines and branches** objective for all three components and returns a failure until it is achieved. `test:unit:cov` is an alias for that strict check. Re-record a baseline only as an explicit reviewed measurement change with `node scripts/coverage.cjs --record-baseline`; recording is refused in CI and strict mode. Never refresh it merely to hide a regression.
+
+## Quality gates
+
+`pnpm check` runs the Docker-free local checks. The canonical checks are:
+
+```bash
+pnpm typecheck             # backend, auth-service/shared libs, tests and tooling
+pnpm lint                  # no --fix, warnings fail
+pnpm format:check          # no file writes
+pnpm build:all             # both app builds + verify-build runtime asset checks
+pnpm test:infrastructure
+pnpm test:unit
+pnpm test:coverage          # component regression gate
+```
+
+`pnpm lint:fix` and `pnpm format` are explicit write operations. Apply them only to intentional changes. Build/coverage outputs are generated artifacts; ordinary checks must not change tracked source/configuration/lock files. Dependency installation is always explicit and frozen.
+
+`.github/workflows/quality.yml` checks pull requests and pushes to `main`: the pinned Node/pnpm baseline on Ubuntu and Windows, full frozen installation including approved native scripts, typechecks, lint/format checks, both builds, unit/safety tests and component coverage regression. Separate Ubuntu jobs run integration, E2E and Docker smoke on disposable infrastructure. The workflow has read-only repository permissions, bounded jobs, no production secrets, and preserves coverage diagnostics after failure.
+
+`.github/workflows/coverage-objective.yml` is a manually triggered strict coverage check. Its expected failure while coverage is below 85% is visible; required baseline gates do not use `continue-on-error` to hide failures. Local checks and workflow inspection do not prove a successful GitHub-hosted run; that requires a real run after publishing the changes.
+
+See [AGENTS.md](AGENTS.md) for commands, ownership constraints, architecture boundaries and generated-artifact rules. M0 establishes a safe engineering baseline; security/session/delivery findings and wider documentation cleanup remain subsequent modernization work.
 
 ## Deployment
 
@@ -377,7 +503,7 @@ One behavior worth knowing before running tests against a shared database: `User
 | `auth-service` | built from `docker/auth-service.Dockerfile` | gRPC-only credential/token service, capped at `cpus: 4.0` |
 | `backend`      | built from `docker/backend.Dockerfile` | the API itself, dials `auth-service` via gRPC (`AUTH_SERVICE_GRPC_URL`) |
 
-Both images are two-stage builds (build → slim `node:22-alpine` runtime) and each copies `libs/` into its runtime stage — the `.proto` contract and shared schema are read from disk at runtime, not compiled in. The backend container runs migrations before starting the server: `node apps/backend/scripts/migrate.cjs && node dist/apps/backend/apps/backend/src/main.js` — **migrations apply automatically on every container start**, so a fresh deploy never needs a manual migration step. `auth-service` has no migrations of its own — it connects to the same, already-migrated database.
+Both images are two-stage builds with digest-pinned `node:22.23.5-alpine` build/runtime stages. Shared TypeScript libraries/schema are compiled into each application's dist tree; Nest copies `auth.proto` beside the compiled contracts. Runtime resolution uses `__dirname` and does not require source `libs/` or the source checkout. Backend JSON translations, all four Handlebars fallbacks and CJS/ESM logging transports are packaged and checked by `pnpm build:all`. Both images currently copy the full installed `node_modules`, so dependency security review must include every installed production path. The backend container runs `node apps/backend/scripts/migrate.cjs && node dist/apps/backend/apps/backend/src/main.js`: SQL migrations run automatically before HTTP startup. `auth-service` has no separate migration runner and uses the shared database. Transactional/concurrent migration safety remains a later modernization task.
 
 Steps for a real deployment:
 
@@ -385,7 +511,7 @@ Steps for a real deployment:
 2. Provide every `${VAR:?...}` referenced in that file as a real secret — the app **refuses to boot** if any required one is missing (fail-fast by design, not a runtime surprise).
 3. Set `host.environment: production`, `auth.cookies.*.secure: true`, `auth.cookies.*.sameSite: strict`, `auth.csrf.enabled: true`.
 4. Set real `swagger.user`/`swagger.password` (Basic Auth in front of `/api/docs`) or disable Swagger entirely in production.
-5. Point `s3.*` at your real object storage and `mailer.*` at a real SMTP relay — both modules silently no-op without them, which is fine for a demo but not for production.
+5. Point `s3.*` at your real object storage and configure `mailer.*` for a real SMTP relay, including TLS and credentials as described in [Mail](#mail). Missing/invalid mail configuration fails at boot.
 6. `docker compose --env-file docker/.env -f docker/docker-compose.yaml up -d` (or run the built image directly against your own Postgres/Redis/S3).
 
 ## Dependencies
@@ -399,10 +525,14 @@ Dependencies track their latest published version, with the following exceptions
 | `sonic-boom`           | `^4.2.0`  | `pino@10` depends on `sonic-boom@^4.0.1` internally, and the custom GELF transport (`utils/pino-gelf.mts`) constructs `SonicBoom` directly; kept aligned with pino's own dependency rather than ahead of it. |
 | `@swc/cli`             | `^0.7.10` | Not used by the build or test pipeline (`nest build` compiles via `tsc`, tests run via `ts-jest`); the 0.8 line was not taken since 0.x version bumps are semver-breaking by convention. |
 
-Two dependencies were removed rather than upgraded:
+Dependencies removed during modernization include:
 
 - **`uuid`** — v12+ releases are ESM-only and do not `require()` from this project's CommonJS build output. The only usages (`uuid.v4()` for refresh-token JWT IDs and CSRF tokens, and the `NIL` constant) were replaced with `node:crypto`'s `randomUUID()` and a literal string.
 - **`@golevelup/ts-jest`** — declared in `package.json` but not referenced anywhere in the codebase; removed.
+- **`@nestjs-modules/mailer`** — replaced by a direct, patched Nodemailer 10.6.2 infrastructure adapter and the independent renderer. Its unused preview/parser/template-engine closure is no longer required. Nodemailer 10 supplies its own types; no `@types/nodemailer` package is needed.
+- **`@types/pug`** — no Pug consumer remains after removing the mailer wrapper.
+
+MJML remains at the reviewed 5.4.1 runtime release, now a direct dependency with `@types/mjml` 5.4.2 for its asynchronous API. The eight M1 security/compatibility overrides remain because the retained MJML/tooling parent paths still require them; a healthy Nodemailer 10 copy does not patch an affected 9.x copy. Final dependency acceptance requires fresh full/production audits and inspection of both actual runtime images, not just package declarations.
 
 Two upgrades required source changes beyond the version bump:
 

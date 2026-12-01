@@ -43,6 +43,8 @@ export function createBackendAdapter(): FastifyAdapter {
 
 /** Configure the real HTTP pipeline before either app.listen() or app.init(). */
 export async function configureBackendApplication(app: NestFastifyApplication): Promise<void> {
+  // The mail provider must cancel and await owned sends when the production process stops.
+  app.enableShutdownHooks(['SIGINT', 'SIGTERM']);
   const httpServer = app.getHttpAdapter();
   const fastify = httpServer.getInstance();
   const logger = app.get(Logger);

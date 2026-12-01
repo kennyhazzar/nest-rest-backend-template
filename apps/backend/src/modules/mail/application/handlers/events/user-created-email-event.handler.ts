@@ -3,7 +3,7 @@ import { EventsHandler, IEventHandler } from '@nestjs/cqrs';
 import { ConfigService } from '@nestjs/config';
 import { UserCreatedEvent } from '@/modules/users/application/events';
 import { MailRepository } from '../../../domain/repositories/mail.repository';
-import { MailService } from '../../../infrastructure/services/mail.service';
+import { MailQueue } from '../../ports/mail-queue';
 import { Mail } from '../../../domain/entities/mail.entity';
 import { MailTemplateType } from '../../../domain/enums/mail-template-type.enum';
 
@@ -33,7 +33,7 @@ export class UserCreatedEmailEventHandler implements IEventHandler<UserCreatedEv
 
   constructor(
     private readonly mailRepository: MailRepository,
-    private readonly mailService: MailService,
+    private readonly mailService: MailQueue,
     private readonly configService: ConfigService,
   ) {}
 

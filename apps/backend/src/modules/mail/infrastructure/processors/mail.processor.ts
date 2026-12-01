@@ -8,7 +8,7 @@ interface SendMailJobData {
   to: string;
   subject: string;
   template: string;
-  context: Record<string, any>;
+  context: Record<string, unknown>;
 }
 
 @Processor('mail')

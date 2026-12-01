@@ -47,7 +47,7 @@
       <h1>{{title}}</h1>
     </div>
     <div class="content">
-      <p class="message">{{content}}</p>
+      <p class="message">{{#if content}}{{content}}{{else}}{{message}}{{/if}}</p>
     </div>
     <div class="footer">
       <p>Вы получили это письмо, потому что у вас есть аккаунт в системе видеонаблюдения.</p>

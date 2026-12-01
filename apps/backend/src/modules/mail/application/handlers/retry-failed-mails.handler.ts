@@ -2,13 +2,13 @@ import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
 
 import { MailRepository, MailStatus } from '../../domain';
 import { RetryFailedMailsCommand } from '../commands/retry-failed-mails.command';
-import { MailService } from '../../infrastructure/services/mail.service';
+import { MailQueue } from '../ports/mail-queue';
 
 @CommandHandler(RetryFailedMailsCommand)
 export class RetryFailedMailsHandler implements ICommandHandler<RetryFailedMailsCommand> {
   constructor(
     private readonly mailRepository: MailRepository,
-    private readonly mailService: MailService,
+    private readonly mailService: MailQueue,
   ) {}
 
   async execute(): Promise<number> {

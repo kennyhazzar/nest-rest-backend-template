@@ -119,11 +119,18 @@ auth:
 
 # Email configuration
 mailer:
+  provider: smtp
   host: ${MAILER_HOST:?MAILER_HOST is required}
   port: ${MAILER_PORT:-587}
+  secure: ${MAILER_SECURE:-false} # true for implicit TLS, normally port 465
+  requireTLS: true # require STARTTLS on non-implicit SMTP; certificate validation stays enabled
   user: ${MAILER_USER:?MAILER_USER is required}
   pass: ${MAILER_PASS:?MAILER_PASS is required}
   from: ${MAILER_FROM:?MAILER_FROM is required}
+  connectionTimeoutMs: 5000
+  greetingTimeoutMs: 5000
+  socketTimeoutMs: 5000
+  sendTimeoutMs: 10000
 
 # S3 storage (production)
 s3:
