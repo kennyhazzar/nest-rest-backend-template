@@ -1,5 +1,8 @@
 import { Module } from '@nestjs/common';
-import { BullModule } from '@nestjs/bullmq';
+import { CaptchaSettings } from './infrastructure/captcha-settings';
+import { CaptchaPoolRepository } from './domain/repositories/captcha-pool.repository';
+import { PostgresCaptchaPool } from './infrastructure/repositories/captcha-pool.drizzle';
+import { CaptchaGarbageCollector } from './infrastructure/storage/captcha-garbage-collector';
 import { CqrsModule } from '@nestjs/cqrs';
 import { FileModule } from '@/modules/file/file.module';
 import { UsersModule } from '@/modules/users/users.module';
@@ -22,13 +25,17 @@ import { CaptchaController } from './presentation/controllers/captcha.controller
 import { AdminCaptchaController } from './presentation/controllers/admin-captcha.controller';
 
 @Module({
-  imports: [CqrsModule, FileModule, UsersModule, BullModule.registerQueue({ name: 'captcha-generation' })],
+  imports: [CqrsModule, FileModule, UsersModule],
   controllers: [CaptchaController, AdminCaptchaController],
   providers: [
     ...CaptchaCommandHandlers,
     ...CaptchaQueryHandlers,
     CaptchaAnswerNormalizer,
     CaptchaGenerationProcessor,
+    CaptchaGarbageCollector,
+    CaptchaSettings,
+    PostgresCaptchaPool,
+    { provide: CaptchaPoolRepository, useExisting: PostgresCaptchaPool },
     { provide: CaptchaRepository, useClass: CaptchaRepositoryDrizzle },
     { provide: CaptchaHashingPort, useClass: HmacCaptchaHashingService },
     { provide: CaptchaPoolPort, useClass: RedisCaptchaPool },

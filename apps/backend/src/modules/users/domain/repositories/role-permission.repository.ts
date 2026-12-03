@@ -51,14 +51,9 @@ export abstract class RolePermissionRepository {
   abstract createMany(permissions: RolePermissionCreatePayload[]): Promise<IRolePermission[]>;
 
   /**
-   * Delete all permissions for role
+   * Remove custom grants and tombstone system grants for this role.
    */
   abstract deleteByRoleType(roleType: RoleType): Promise<void>;
-
-  /**
-   * Delete all permissions (for recreation)
-   */
-  abstract deleteAll(): Promise<void>;
 
   /**
    * Count total permissions

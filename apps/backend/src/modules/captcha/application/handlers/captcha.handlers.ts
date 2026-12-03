@@ -5,9 +5,8 @@ import {
   ServiceUnavailableException,
   UnprocessableEntityException,
 } from '@nestjs/common';
-import { InjectQueue } from '@nestjs/bullmq';
+import { CaptchaPoolRepository } from '../../domain/repositories/captcha-pool.repository';
 import { CommandHandler, ICommandHandler, IQueryHandler, QueryHandler } from '@nestjs/cqrs';
-import { Queue } from 'bullmq';
 import { ConfigService } from '@nestjs/config';
 import { randomBytes } from 'node:crypto';
 import { digestAuthToken } from '@libs/auth/auth-token';
@@ -16,7 +15,6 @@ import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 import {
   CaptchaChallengeContext,
   CaptchaChallengeStatus,
-  CaptchaConfigStatus,
   CaptchaDifficulty,
   CaptchaTemplateStatus,
 } from '../../domain/captcha.types';
@@ -68,6 +66,7 @@ export class CreateCaptchaConfigDraftHandler implements ICommandHandler<CreateCa
   constructor(
     private readonly repo: CaptchaRepository,
     private readonly generator: CaptchaGeneratorPort,
+    private readonly pools: CaptchaPoolRepository,
   ) {}
 
   async execute({ templateId, configJson, createdByUserId }: CreateCaptchaConfigDraftCommand) {
@@ -77,17 +76,16 @@ export class CreateCaptchaConfigDraftHandler implements ICommandHandler<CreateCa
       throw new UnprocessableEntityException('captcha.generator.unsupported');
 
     const validated = await this.generator.validateConfig(configJson);
-    const version = await this.repo.nextConfigVersion(templateId);
-    return this.repo.createConfig({ templateId, version, configJson: validated, createdByUserId });
+    return this.pools.createDraft(templateId, validated, createdByUserId);
   }
 }
 
 @CommandHandler(ActivateCaptchaConfigCommand)
 export class ActivateCaptchaConfigHandler implements ICommandHandler<ActivateCaptchaConfigCommand> {
-  constructor(private readonly repo: CaptchaRepository) {}
+  constructor(private readonly pools: CaptchaPoolRepository) {}
 
-  async execute({ configId }: ActivateCaptchaConfigCommand) {
-    return this.repo.activateConfig(configId);
+  async execute({ configId, expectedActiveConfigId }: ActivateCaptchaConfigCommand) {
+    return this.pools.activate(configId, expectedActiveConfigId);
   }
 }
 
@@ -116,22 +114,9 @@ export class GenerateCaptchaPreviewHandler implements ICommandHandler<GenerateCa
 
 @CommandHandler(EnqueueCaptchaGenerationBatchCommand)
 export class EnqueueCaptchaGenerationBatchHandler implements ICommandHandler<EnqueueCaptchaGenerationBatchCommand> {
-  constructor(
-    private readonly repo: CaptchaRepository,
-    @InjectQueue('captcha-generation') private readonly queue: Queue,
-  ) {}
-
-  async execute({ configId, count, difficulty }: EnqueueCaptchaGenerationBatchCommand) {
-    const config = await this.repo.findConfigById(configId);
-    if (!config) throw new NotFoundException('captcha.config.notFound');
-    if (config.status !== CaptchaConfigStatus.ACTIVE) throw new ConflictException('captcha.config.notActive');
-
-    await this.queue.add(
-      'generate-batch',
-      { configId, count, difficulty },
-      { attempts: 3, backoff: { type: 'exponential', delay: 5_000 }, removeOnComplete: 100, removeOnFail: 100 },
-    );
-    return { queued: true, count, difficulty };
+  constructor(private readonly pools: CaptchaPoolRepository) {}
+  async execute({ configId, count, difficulty, requestId, retryFailed }: EnqueueCaptchaGenerationBatchCommand) {
+    return this.pools.prepare(configId, count, difficulty, requestId, retryFailed);
   }
 }
 
@@ -140,6 +125,7 @@ export class CreateCaptchaChallengeHandler implements ICommandHandler<CreateCapt
   constructor(
     private readonly repo: CaptchaRepository,
     private readonly pool: CaptchaPoolPort,
+    private readonly pools: CaptchaPoolRepository,
     private readonly configService: ConfigService,
   ) {}
 
@@ -153,34 +139,27 @@ export class CreateCaptchaChallengeHandler implements ICommandHandler<CreateCapt
     }
 
     const difficulty = input.difficulty ?? template.defaultDifficulty;
-    let assetId = await this.pool.popAsset({ templateCode, difficulty });
-    let asset = assetId ? await this.repo.reserveAsset(assetId) : null;
-
-    while (assetId && !asset) {
-      assetId = await this.pool.popAsset({ templateCode, difficulty });
-      asset = assetId ? await this.repo.reserveAsset(assetId) : null;
-    }
-
-    if (!asset) {
-      throw new ServiceUnavailableException('captcha.pool.empty');
-    }
-
-    const ttl = this.configService.get<number>('captcha.challengeTtlSeconds', 180);
-    const challenge = await this.repo.createChallenge({
-      assetId: asset.id,
+    const current = await this.repo.findActiveConfig(template.id);
+    const hint = current
+      ? await this.pool.popAsset({ templateId: template.id, configId: current.id, difficulty })
+      : null;
+    const data = {
+      templateId: template.id,
+      difficulty,
       context: input.context,
+      hint,
       subjectHash: hashCaptchaSubject(
         resolveAuthConfiguration((key) => this.configService.get<unknown>(key)).captchaHashPepper,
         input.subject ?? '',
       ),
       riskScore: input.riskScore ?? 0,
-      expiresAt: new Date(Date.now() + ttl * 1000),
-    });
-
+    };
+    const challenge = (await this.pools.issue(data)) ?? (await this.pools.issue({ ...data, hint: null }));
+    if (!challenge) throw new ServiceUnavailableException('captcha.pool.empty');
     return {
       challengeId: challenge.id,
-      imageUrl: `/api/v1/captcha/challenges/${challenge.id}/image`,
-      expiresIn: ttl,
+      imageUrl: '/api/v1/captcha/challenges/' + challenge.id + '/image',
+      expiresIn: challenge.ttl,
     };
   }
 }
@@ -261,7 +240,7 @@ export class GetCaptchaImageHandler implements IQueryHandler<GetCaptchaImageQuer
     }
     const asset = await this.repo.findAssetById(challenge.assetId);
     if (!asset) throw new NotFoundException('captcha.asset.notFound');
-    return this.storage.getObjectStream(asset.storageKey);
+    return this.storage.getObjectStream(asset.storageKey, asset.objectVersionId);
   }
 }
 
@@ -270,19 +249,32 @@ export class GetCaptchaPoolsHandler implements IQueryHandler<GetCaptchaPoolsQuer
   constructor(
     private readonly repo: CaptchaRepository,
     private readonly pool: CaptchaPoolPort,
+    private readonly pools: CaptchaPoolRepository,
   ) {}
 
   async execute() {
     const templates = await this.repo.listTemplates();
-    const rows: Array<{ templateCode: string; difficulty: CaptchaDifficulty; size: number }> = [];
+    const rows: Array<{
+      templateCode: string;
+      configId: string;
+      difficulty: CaptchaDifficulty;
+      size: number;
+      cacheSize: number;
+    }> = [];
     for (const template of templates) {
-      for (const difficulty of Object.values(CaptchaDifficulty)) {
+      const current = await this.repo.findActiveConfig(template.id);
+      if (!current) continue;
+      for (const row of await this.pools.stock(current.id))
         rows.push({
           templateCode: template.code,
-          difficulty,
-          size: await this.pool.getPoolSize(template.code, difficulty),
+          configId: current.id,
+          ...row,
+          cacheSize: await this.pool.getPoolSize({
+            templateId: template.id,
+            configId: current.id,
+            difficulty: row.difficulty,
+          }),
         });
-      }
     }
     return rows;
   }

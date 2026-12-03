@@ -2,14 +2,10 @@ import { Logger, NotFoundException } from '@nestjs/common';
 import { CommandHandler, EventBus, ICommandHandler } from '@nestjs/cqrs';
 import { randomBytes } from 'node:crypto';
 import { digestAuthToken } from '@libs/auth/auth-token';
-import { ConfigService } from '@nestjs/config';
 
 import { UserRepository } from '../../domain/repositories/user.repository';
 import { PasswordResetTokenRepository } from '../../domain/repositories/password-reset-token.repository';
 import { PasswordResetToken } from '../../domain/entities/password-reset-token.entity';
-import { MailQueue } from '@/modules/mail/application/ports/mail-queue';
-import { MailRepository } from '@/modules/mail/domain/repositories/mail.repository';
-import { Mail, MailTemplateType } from '@/modules/mail/domain';
 import { AdminResetPasswordCommand } from '../commands/admin-reset-password.command';
 import { AdminPasswordResetRequestedEvent } from '../events/auth.events';
 
@@ -20,9 +16,6 @@ export class AdminResetPasswordHandler implements ICommandHandler<AdminResetPass
   constructor(
     private readonly userRepository: UserRepository,
     private readonly resetTokenRepository: PasswordResetTokenRepository,
-    private readonly mailRepository: MailRepository,
-    private readonly mailService: MailQueue,
-    private readonly configService: ConfigService,
     private readonly eventBus: EventBus,
   ) {}
 
@@ -43,23 +36,11 @@ export class AdminResetPasswordHandler implements ICommandHandler<AdminResetPass
         tokenVersion: user.tokenVersion,
         expiresAt,
       }),
+      { recipient: user.email, secret: token },
     );
 
-    const baseUrl = this.configService.getOrThrow<string>('host.origin');
-    const resetUrl = `${baseUrl}/reset-password?token=${token}`;
-
-    const mail = Mail.create({
-      to: user.email,
-      subject: 'Сброс пароля администратором',
-      template: MailTemplateType.PASSWORD_RESET,
-      context: { resetUrl, expiryMinutes: 1440 },
-    });
-    const savedMail = await this.mailRepository.create(mail);
-    await this.mailService.addToQueue(savedMail);
     this.eventBus.publish(new AdminPasswordResetRequestedEvent(userId));
-    this.logger.log(
-      `Admin password reset requested: userId=${userId} email=${user.email} expiresAt=${expiresAt.toISOString()}`,
-    );
+    this.logger.log(`Admin password reset requested: userId=${userId} expiresAt=${expiresAt.toISOString()}`);
 
     return { success: true };
   }

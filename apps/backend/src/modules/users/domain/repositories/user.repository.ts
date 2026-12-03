@@ -16,7 +16,7 @@ export abstract class UserRepository {
 
   abstract findActiveSessionUser(userId: IdType, sessionId: string): Promise<User | null>;
 
-  abstract create(user: User): Promise<User>;
+  abstract create(user: User, options?: { welcome: true }): Promise<User>;
 
   abstract update(userId: IdType, update: UserUpdatePayload): Promise<UpdateAffected>;
 

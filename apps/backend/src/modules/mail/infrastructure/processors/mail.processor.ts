@@ -1,25 +1,64 @@
 import { Processor, WorkerHost } from '@nestjs/bullmq';
-import { Job } from 'bullmq';
-
+import { Logger, OnApplicationBootstrap } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { DelayedError, Job } from 'bullmq';
+import { mailJob } from '../delivery-outcome';
 import { MailService } from '../services/mail.service';
 
-interface SendMailJobData {
-  mailId: string;
-  to: string;
-  subject: string;
-  template: string;
-  context: Record<string, unknown>;
-}
+@Processor('mail-v2', { autorun: false })
+export class MailProcessor extends WorkerHost implements OnApplicationBootstrap {
+  private readonly logger = new Logger(MailProcessor.name);
+  private change = Promise.resolve();
+  private accepting = false;
 
-@Processor('mail')
-export class MailProcessor extends WorkerHost {
-  constructor(private readonly mailService: MailService) {
+  constructor(
+    private readonly service: MailService,
+    private readonly config: ConfigService,
+  ) {
     super();
   }
 
-  async process(job: Job<SendMailJobData>): Promise<void> {
-    const { mailId, to, subject, template, context } = job.data;
+  async onApplicationBootstrap(): Promise<void> {
+    if (this.config.get('delivery.workersEnabled') === false) return;
+    await this.service.watchConsumer((accepting) => this.setAccepting(accepting));
+  }
 
-    await this.mailService.sendMail(mailId, to, subject, template, context);
+  private setAccepting(accepting: boolean): Promise<void> {
+    this.accepting = accepting;
+    this.change = this.change
+      .then(async () => {
+        if (!this.accepting) {
+          if (this.worker.isRunning() && !this.worker.isPaused()) await this.worker.pause(true);
+        } else if (!this.worker.closing) {
+          if (this.worker.isPaused()) this.worker.resume();
+          else if (!this.worker.isRunning())
+            void this.worker.run().catch(() => this.logger.error('DELIVERY_WORKER_STOPPED'));
+        }
+      })
+      .catch(() => this.logger.error('DELIVERY_WORKER_READINESS_UNAVAILABLE'));
+    return this.change;
+  }
+
+  async process(job: Job<unknown>, token?: string): Promise<void> {
+    const ref = mailJob(job.data);
+    if (!ref || job.name !== 'submit') throw new Error('delivery.invalid_job');
+    let result: void | 'defer';
+    try {
+      result = await this.service.process(ref);
+    } catch {
+      throw new Error('delivery.process_unavailable');
+    }
+    if (result === 'defer') {
+      const lockToken = token ?? job.token;
+      if (!lockToken) throw new Error('delivery.job_lock_missing');
+      // Keep exactly this generation. BullMQ moveToDelayed skips the attempt counter;
+      // DelayedError tells the Worker that the lock has already been released.
+      try {
+        await job.moveToDelayed(Date.now() + 1000, lockToken);
+      } catch {
+        throw new Error('delivery.job_deferral_unavailable');
+      }
+      throw new DelayedError();
+    }
   }
 }

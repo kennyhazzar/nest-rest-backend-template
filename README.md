@@ -1,6 +1,6 @@
 # Nest REST Backend Template
 
-NestJS REST API template. Feature-module architecture with light DDD layering, CQRS command/query/event buses, RBAC via CASL, cookie/JWT hybrid authentication, and a YAML-first configuration system — built to be cloned and extended. The M1/M1.1 dependency and mail work does not complete the remaining authentication, delivery and infrastructure modernization milestones.
+NestJS REST API template with CQRS, CASL authorization, cookie/JWT authentication, PostgreSQL-backed delivery and a YAML configuration shared by the backend and auth-service.
 
 ## Table of contents
 
@@ -31,9 +31,9 @@ NestJS REST API template. Feature-module architecture with light DDD layering, C
 - Cookie-based JWT auth (access + refresh), CSRF double-submit protection, brute-force lockout, passwordless magic-link login, password reset/change
 - i18n-aware error responses and validation messages (`ru`/`en`)
 - File storage via any S3-compatible backend (MinIO locally)
-- Mail submission via independent SMTP and Handlebars/MJML ports + BullMQ queue, with explicit retry
-- In-app notifications, dispatched asynchronously
-- Custom captcha module: SVG generation, Redis-backed pre-generated pool, admin authoring UI endpoints
+- PostgreSQL transactional outbox and BullMQ dispatch for templated SMTP submissions
+- In-app feed and optional email notifications respecting user preferences
+- SVG CAPTCHA preparation and activation with a PostgreSQL inventory, Redis hints and versioned S3 assets
 - Admin module: dashboard stats, access-log audit trail, system settings
 - Health checks (`@nestjs/terminus`), request IDs, structured Pino logs, optional Graylog/Elasticsearch/Zabbix
 - Field-level AES-256-GCM encryption service for sensitive columns
@@ -64,7 +64,7 @@ This is an **Nest CLI monorepo** with two deployable apps and a `libs/` layer sh
 
 - `apps/backend` — the main REST API (Fastify, HTTP), everything except credential verification/token issuance.
 - `apps/auth-service` — a standalone **gRPC microservice** that owns login, refresh-token rotation, logout, and password reset/change. It exists because Argon2id password verification is CPU-bound work: a load test showed a login surge pinning the single backend process at >1000% CPU and dragging every other endpoint's latency up 40-70% along with it. Isolating that work into its own process/container means a login flood degrades login, not the rest of the product. `docker/docker-compose.yaml` caps it at `cpus: 4.0` for the same reason — without a quota, one noisy container can still starve CPU-scheduling for its neighbors even on a single Docker host.
-- `libs/` — code genuinely shared by both apps (not a dumping ground for anything auth-adjacent): `libs/contracts/auth` (the gRPC `.proto` + hand-written TS types + failure-reason enums), `libs/contracts/users` (`RoleType`, used both in JWT payloads and CASL), `libs/auth` (`PasswordService`/`PasswordServiceAdapter`, JWT payload shape, `AuthMode`), `libs/database` (the shared Drizzle schema for `user`/`user_role`/`role_permission`/`refresh`/`password_reset_token` — each app opens its own connection pool against it), `libs/common` (`IdType`, `IBaseEntity`, the YAML config loader).
+- `libs/` contains the shared REST/gRPC types, auth policies, database schemas and delivery intent writer. Each application opens its own PostgreSQL pool. `libs/common` owns shared configuration parsing.
 
 Backend CQRS handlers call `AuthGatewayPort`, implemented by `AuthGrpcGatewayAdapter`. Auth-service owns credential verification and short authoritative authentication transactions; HTTP controllers own credential transport and cookie emission. Profile fields (name, theme, notification preferences) remain in backend. Browser clients must use the CSRF bootstrap; native HYBRID clients select bearer transport explicitly. See [authentication contracts and upgrade notes](docs/authentication.md) before upgrading an existing deployment.
 
@@ -82,7 +82,7 @@ Rules that hold across the codebase:
 
 - **Controllers never contain business logic.** They validate input (DTO + `ValidationPipe`) and dispatch a `CommandBus`/`QueryBus` call. All decision-making lives in a handler.
 - **Nothing holds an infrastructure dependency (ORM, HTTP/gRPC client) directly** — only an abstract class (the port), with exactly one adapter implementing it, bound in the module's `providers`. `UserRepository → UserRepositoryDrizzle` and `AuthGatewayPort → AuthGrpcGatewayAdapter` are the same pattern; swapping an implementation later means writing a new adapter, not touching application code.
-- **Cross-module communication goes through the `EventBus`**, not direct service calls. E.g. `UserCreatedEvent` (published in `users`) is consumed independently by `mail` (welcome email) and `notification` (welcome notification).
+- Account creation, password recovery and account lock commit their delivery intents together with the business change. The event bus continues to carry audit notifications.
 - Authentication's HTTP surface still lives inside `UsersModule` (`presentation/controllers/auth.controller.ts`) — tightly coupled to the user aggregate (login attempts, lockout state, roles) even though the CPU-heavy verification now runs in `apps/auth-service`.
 - Global cross-cutting pieces (guards, decorators, exceptions, interceptors, i18n, config, CASL ability factory) live directly under `apps/backend/src/*`, not inside a module. CASL/RBAC in particular stays entirely in `apps/backend` — it's authorization checked on every protected request across every module, not an auth-service concern.
 
@@ -123,7 +123,7 @@ apps/auth-service/
     modules/auth/
       domain/                 # AuthUser/RefreshTokenRecord/PasswordResetToken — narrow, auth-only fields
       application/             # LoginCommand/Handler + 5 more, mirror apps/backend's former logic
-      infrastructure/          # Drizzle repos, TokenIssuerService (JWT), MailProducerService (BullMQ)
+      infrastructure/          # transactional auth state, token issuer and delivery intent writer
       presentation/            # AuthGrpcController (@GrpcMethod, converts proto ↔ commands)
 
 libs/
@@ -131,7 +131,8 @@ libs/
     auth/                    # auth.proto + hand-written TS types + failure-reason enums
     users/                   # RoleType (shared JWT payload / CASL contract)
   auth/                      # PasswordService/PasswordServiceAdapter, JWT payload shape, AuthMode
-  database/                  # shared Drizzle schema (user/user_role/role_permission/refresh/password_reset_token)
+  database/                  # shared user, auth, delivery and CAPTCHA schemas
+  delivery/                  # transaction-scoped delivery intents and protected payloads
   common/                    # IdType, IBaseEntity, YAML config loader
 
 drizzle/migrations/           # generated SQL migrations (schema is centrally owned/migrated by apps/backend)
@@ -159,7 +160,7 @@ To start the persistent development stack:
 
 ```bash
 cp docker/.env.example docker/.env
-# Edit docker/.env and replace the example credentials before starting the stack.
+# Set deployment secrets, a dedicated CAPTCHA storage namespace and the delivery keyring.
 pnpm docker
 ```
 
@@ -173,7 +174,7 @@ The API is at `http://localhost:3000/api/v1`, Swagger UI at `http://localhost:30
 - One admin user, built from `ADMIN_EMAIL` / `ADMIN_PASSWORD` in `docker/.env` — password must satisfy `isStrongPassword` (8+ chars, upper/lower/number/symbol) or boot fails
 - Default notification and mail templates
 
-Startup performs the existing role/admin/template seed checks. Permission seeding still compares the row count and may reset permissions when it differs; transactional migration/seeding changes remain a later modernization task. `NODE_ENV=test` no longer triggers database cleanup during application bootstrap.
+A fresh database receives the initial catalog and bootstrap administrator in one transaction. Subsequent startups preserve custom grants, disabled permissions and tombstones. An upgraded installation records missing default grants as inactive. See [migration and recovery operations](docs/data-recovery.md).
 
 For a bare-metal (non-Docker) dev loop:
 
@@ -258,7 +259,7 @@ Files are versioned (`file_version`), streamed through the backend rather than r
 
 ### Mail
 
-**No HTTP controller** — existing business callers use `SendMailCommand` or the `MailQueue` application port. Both backend and auth-service retain the BullMQ queue `mail`, job `send-mail` and payload `{mailId,to,subject,template,context}`. The backend worker renders the template and submits it through `EmailProvider`; auth-service continues to create/enqueue reset and lockout mail without a transport SDK. Existing queued messages remain compatible. The queue/DB payload still has a single `to` string and templated HTML; the richer recipient/body/attachment capabilities below belong to the transport port, not new queue fields.
+Business callers use `SendMailCommand` with an operation identity or write an intent through the transaction that changes account or notification state. Both applications write to PostgreSQL. The backend publishes `mail-v2` jobs containing only `{v,eventId,generation}`. At consumption it resolves the authoritative mail, rechecks eligibility and obtains the rendering context. Upgrading a deployment with legacy jobs requires the [drain and purge procedure](docs/data-recovery.md).
 
 `mail/application/ports/email-provider.ts` defines application-owned mailbox, body, attachment, correlation and outcome types. The infrastructure SMTP adapter is the only production owner of Nodemailer types and API calls. `@nestjs-modules/mailer` was removed because production already supplied rendered HTML and bypassed its template adapter; its unused template engines and preview dependencies added no required behavior. No HTTP provider SDK is installed. To use another provider, implement `EmailProvider`, bind it in `MailModule` and add its configuration validation and controlled fixture tests. Only `mailer.provider: smtp` is currently supported; selecting another name fails at boot.
 
@@ -270,7 +271,7 @@ Submission outcomes are deliberately separate:
 - `rejected` distinguishes explicit temporary/permanent failures. No raw SMTP response or SDK error escapes the adapter.
 - `unknown` means a timeout, cancellation or lost response after dispatch may have occurred after acceptance. Retrying can duplicate the message.
 
-The existing DB enum is unchanged: `sent`/`sentAt` means complete transport acceptance, never confirmed delivery; `failed` records a safe `email.*` code for rejection, partial acceptance or an unknown outcome and increments attempts. Failures still propagate to queue callers. No automatic mail-job retry policy is configured. The existing `RetryFailedMailsCommand` can explicitly requeue failed rows while attempts are below five, including permanent/unknown failures; the operator must assess duplicate risk. The adapter performs one send and has no transparent retry. Durable recovery, selective recipient retries, outbox atomicity, delivery/bounce tracking and the existing notification `sent`-after-enqueue semantics remain M3 work.
+Use `mail.state` and the attempt ledger for submission outcomes. Known temporary rejections have bounded retries. Partial acceptance, ambiguous transport errors and a lost acknowledgement after dispatch require an operator decision. A delivery receipt requires a separate external mechanism. See [recovery operations](docs/data-recovery.md).
 
 SMTP connection/greeting/socket timeouts default to 5 seconds and the overall send deadline to 10 seconds. Native per-message cancellation closes the owned connection; an already-aborted signal prevents dispatch. Shutdown hooks are enabled for SIGINT/SIGTERM: the adapter stops new work, aborts active sends, awaits their completion and closes its transport. TLS certificate validation stays enabled. Port 465 defaults to implicit TLS; production non-implicit SMTP defaults to required STARTTLS. Mailpit uses `secure: false`, `requireTLS: false` and needs no credentials. Raw SMTP logging is disabled, and submission logs contain only category/counts, with no addresses, subjects, bodies, reset links, credentials or provider message IDs.
 
@@ -300,11 +301,11 @@ Handlebars escapes variable values and rejects missing fields used directly in t
 
 For MJML, store Handlebars source beginning with `<mjml>` in DB content (or a trusted `.hbs` fallback); the renderer first expands Handlebars, then runs the real MJML HTML/CSS/SVG pipeline. `mj-include` is rejected and includes/config options are disabled. MJML 5.4.1 also loads CWD configuration during module import, so the renderer checks for `.mjmlconfig`/`.mjmlconfig.js` before its lazy import and fails closed if either exists or cannot be checked. Custom components/config files are unsupported. Server filesystem writers remain trusted: this guard is not isolation from someone who can replace application files concurrently.
 
-Template source is trusted admin/server content, not an arbitrary hostile-template sandbox. Context/source/output size and depth limits reduce accidental misuse; the post-render output cap does not enforce a hard CPU/heap execution budget for nested template loops. Supporting user-authored hostile templates would require separately designed resource isolation. Renderer unit tests need no SMTP. E2E tests verify real received Mailpit MIME/attachments and unchanged auth/notification queue flows; controlled loopback SMTP tests cover actual rejection, unknown outcomes, cancellation and connection cleanup. Runtime tokens/MIME from auth tests stay in memory and are never snapshotted.
+Template source is trusted admin/server content, not an arbitrary hostile-template sandbox. Context/source/output size and depth limits reduce accidental misuse; the post-render output cap does not enforce a hard CPU/heap execution budget for nested template loops. Supporting user-authored hostile templates would require separately designed resource isolation. Renderer unit tests need no SMTP. E2E tests verify real received Mailpit MIME/attachments and auth/notification delivery flows; controlled loopback SMTP tests cover actual rejection, unknown outcomes, cancellation and connection cleanup. Runtime tokens/MIME from auth tests stay in memory and are never snapshotted.
 
 ### Notification
 
-In-app notifications for the current user, dispatched asynchronously via a BullMQ `notifications` queue.
+The feed lists visible in-app notifications for the authenticated user. Optional email creates one linked mail intent when channel preferences permit it. Account recovery and account-lock notices follow the security-mail policy.
 
 | Method | Path                          | Auth        | Purpose                       |
 | ------ | ------------------------------ | ----------- | -------------------------------- |
@@ -323,11 +324,11 @@ Home-grown SVG text captcha — no third-party captcha service dependency.
 | POST   | `/captcha/challenges`                        | —           | Issue a challenge from the pre-generated pool |
 | GET    | `/captcha/challenges/:id/image`              | —           | Stream the challenge image                  |
 | POST   | `/captcha/challenges/:id/verify`             | —           | Verify a submitted answer                    |
-| CRUD   | `/admin/captcha/templates`, `/configs`, `/pools`, `/metrics` | JWT + policy | Author templates/configs, trigger batch pre-generation, inspect the Redis pool |
+| CRUD   | `/admin/captcha/templates`, `/configs`, `/pools`, `/metrics` | JWT + policy | Prepare and activate versions, inspect available inventory and Redis hints |
 
-Design: challenge images are **pre-generated in bulk** into an S3-backed pool and tracked in Redis (`RedisCaptchaPool`), rather than generated synchronously per request — batch generation runs through a BullMQ `captcha-generation` queue/processor. Answers are hashed with HMAC (`HmacCaptchaHashingService`), never stored in plaintext. This is what the login lockout flow (see below) points users at once `requiresCaptcha` is returned.
+Workers pre-generate SVG images against durable PostgreSQL build slots. A challenge transaction reserves one verified, versioned S3 asset from the active config. Image reads use its precise object version. Redis caches inventory hints and can be rebuilt from PostgreSQL.
 
-> **Note**: unlike roles/admin/mail templates, **captcha templates are not seeded automatically**. Challenge creation defaults to template code `svg-text-ru-v1` and 404s if it doesn't exist and isn't `ACTIVE`. On a fresh environment, an admin must create it (and an active config) via `POST /admin/captcha/templates` + `.../configs` + `.../activate` before any captcha-gated flow works.
+A fresh deployment needs an administrator to create the `svg-text-ru-v1` template and a draft, prepare stock in each configured difficulty and activate it with the expected current config. Configure the deployment namespace and pepper generation before opening CAPTCHA-protected login. See [CAPTCHA operations](docs/data-recovery.md).
 
 ### Admin
 
@@ -368,13 +369,13 @@ Not a REST module — an `OnModuleInit` hook that runs seeding (roles, permissio
 
 ## Background jobs
 
-Three BullMQ queues, all backed by the same Redis instance (`redis.*` config):
+The backend uses Redis for mail transport and CAPTCHA inventory hints. PostgreSQL records delivery and generation work.
 
 | Queue                | Producer                          | Consumer                                 |
 | --------------------- | ------------------------------------ | ------------------------------------------- |
-| `mail`                 | `MailQueue` / `SendMailCommand`; auth-service producer | `MailProcessor` — renders and submits via SMTP; explicit failed-row retry below 5 attempts |
-| `notifications`        | `NotificationDispatchService`        | `NotificationDispatchProcessor` — fans out to enabled channels |
-| `captcha-generation`   | Admin "generate batch" endpoint      | `CaptchaGenerationProcessor` — pre-renders SVG challenges into the pool |
+| `mail-v2` | PostgreSQL outbox dispatcher | `MailProcessor` checks cycle and ownership before SMTP |
+| In-app notifications | Business transaction | Visible immediately after commit |
+| CAPTCHA build slots | Admin preparation and low-watermark refill | Backend workers claim bounded batches in PostgreSQL |
 
 ## i18n
 
@@ -398,7 +399,7 @@ pnpm drizzle:migrate       # apply pending migrations (apps/backend/scripts/migr
 
 Migrations are plain SQL files under `drizzle/migrations/`, applied via a custom runner (not `drizzle-kit migrate`) that tracks applied hashes in `drizzle.__drizzle_migrations` — this runs automatically as the first step of the Docker image's container command (see [Deployment](#deployment)).
 
-The M0 integration suite applies both committed migrations to an empty disposable database, verifies the migration journal and representative tables (including captcha and mail), and checks repeat application. This replaces the outdated claim that these tables were absent from the migration files. Transactional migrations, concurrent migration owners and a full schema-drift check remain later modernization work.
+The migration runner holds one PostgreSQL session advisory lock, verifies the recorded prefix against local SQL and physical schema, and commits each migration together with its tracking entry. Forward SQL uses Drizzle statement breakpoints. The two immutable historical migrations have an exact-byte compatibility adapter. Read the [maintenance procedure](docs/data-recovery.md) before upgrading an existing deployment.
 
 ## Testing
 
@@ -497,20 +498,20 @@ See [AGENTS.md](AGENTS.md) for commands, ownership constraints, architecture bou
 | Service      | Image                    | Purpose                                    |
 | ------------- | --------------------------- | ---------------------------------------------- |
 | `postgres`     | `postgres:17-alpine`        | primary database                                |
-| `redis`        | `redis:8-alpine`            | BullMQ queues + captcha pool                    |
+| `redis`        | `redis:8-alpine`            | BullMQ transport + CAPTCHA hints                    |
 | `minio`        | `minio/minio`               | S3-compatible object storage                    |
 | `minio-init`   | `minio/mc`                  | one-shot bucket creation + versioning           |
 | `mailpit`      | `axllent/mailpit`           | local SMTP catcher + web UI (dev/test only)     |
 | `auth-service` | built from `docker/auth-service.Dockerfile` | gRPC-only credential/token service, capped at `cpus: 4.0` |
 | `backend`      | built from `docker/backend.Dockerfile` | the API itself, dials `auth-service` via gRPC (`AUTH_SERVICE_GRPC_URL`) |
 
-Both images are two-stage builds with digest-pinned `node:22.23.5-alpine` build/runtime stages. Shared TypeScript libraries/schema are compiled into each application's dist tree; Nest copies `auth.proto` beside the compiled contracts. Runtime resolution uses `__dirname` and does not require source `libs/` or the source checkout. Backend JSON translations, all four Handlebars fallbacks and CJS/ESM logging transports are packaged and checked by `pnpm build:all`. Both images currently copy the full installed `node_modules`, so dependency security review must include every installed production path. The backend container runs `node apps/backend/scripts/migrate.cjs && node dist/apps/backend/apps/backend/src/main.js`: SQL migrations run automatically before HTTP startup. `auth-service` has no separate migration runner and uses the shared database. Transactional/concurrent migration safety remains a later modernization task.
+Both images are two-stage builds with digest-pinned `node:22.23.5-alpine` build/runtime stages. Shared TypeScript libraries/schema are compiled into each application's dist tree; Nest copies `auth.proto` beside the compiled contracts. Runtime resolution uses `__dirname` and does not require source `libs/` or the source checkout. Backend JSON translations, all four Handlebars fallbacks and CJS/ESM logging transports are packaged and checked by `pnpm build:all`. Both images currently copy the full installed `node_modules`, so dependency security review must include every installed production path. The backend container runs `node apps/backend/scripts/migrate.cjs && node dist/apps/backend/apps/backend/src/main.js`: SQL migrations run automatically before HTTP startup. `auth-service` has no separate migration runner and uses the shared database. Backends share one migration lock per database. Existing installations require the coordinated maintenance procedure.
 
 Steps for a real deployment:
 
 1. Copy `config.production.yaml.example` → your production config; mount it wherever `CONFIG_FILE` points (see `docker-compose.yaml`'s `backend.volumes` for the pattern).
 2. Provide every `${VAR:?...}` referenced in that file as a real secret — the app **refuses to boot** if any required one is missing (fail-fast by design, not a runtime surprise).
-3. Use HTTPS trusted origins, Secure host-only `__Host-` cookies with `Path=/`, CSRF for browser modes and an explicit trusted-proxy allowlist (default: none). Supply independent `AUTH_RPC_SECRET` and `CAPTCHA_HASH_PEPPER`. Follow [authentication migration notes](docs/authentication.md) for the required coordinated deployment and legacy sign-in/reset-link invalidation.
+3. Use HTTPS trusted origins, Secure host-only `__Host-` cookies with `Path=/`, CSRF for browser modes and an explicit trusted-proxy allowlist (default: none). Supply distinct RPC, CAPTCHA and delivery keys and a deployment-specific CAPTCHA storage namespace. Follow [authentication migration notes](docs/authentication.md) for the required coordinated deployment and legacy sign-in/reset-link invalidation.
 4. Set real `swagger.user`/`swagger.password` (Basic Auth in front of `/api/docs`) or disable Swagger entirely in production.
 5. Point `s3.*` at your real object storage and configure `mailer.*` for a real SMTP relay, including TLS and credentials as described in [Mail](#mail). Missing/invalid mail configuration fails at boot.
 6. `docker compose --env-file docker/.env -f docker/docker-compose.yaml up -d` (or run the built image directly against your own Postgres/Redis/S3).

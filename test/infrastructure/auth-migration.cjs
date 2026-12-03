@@ -1,49 +1,17 @@
 // @ts-check
 const assert = require('node:assert/strict');
 const { randomUUID, randomBytes, createHash } = require('node:crypto');
-const { readFileSync } = require('node:fs');
 const path = require('node:path');
 const { withEnvironment, ROOT } = require('./environment.cjs');
 const { withPostgres } = require('./readiness.cjs');
 const { assertOwnedDatabase } = require('./ownership.cjs');
 const { runOwnedMigrations } = require('./migrations.cjs');
+const { runMigrations } = require('../../apps/backend/scripts/migration-executor.cjs');
+const { protocol, legacyConversion } = require('./m3-migration.cjs');
 const { writeFailure } = require('./diagnostics.cjs');
 
 /** @param {string} value */
 const digest = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
-
-/** Apply only the immutable predecessor schema, on the same ownership-verified connection.
- * This fixture deliberately does not alter the production migration runner.
- * @param {import('pg').Client} client
- */
-async function applyLegacySchema(client) {
-  const source = readFileSync(path.join(ROOT, 'drizzle/migrations/0000_initial.sql'), 'utf8');
-  const journal = /** @type {{entries:Array<{tag:string,when:number}>}} */ (
-    JSON.parse(readFileSync(path.join(ROOT, 'drizzle/migrations/meta/_journal.json'), 'utf8'))
-  );
-  const initial = journal.entries.find((entry) => entry.tag === '0000_initial');
-  assert(initial, 'The immutable predecessor migration is required');
-  await client.query('BEGIN');
-  try {
-    for (const statement of source
-      .split('--> statement-breakpoint')
-      .map((item) => item.trim())
-      .filter(Boolean))
-      await client.query(statement);
-    await client.query('CREATE SCHEMA drizzle');
-    await client.query(
-      'CREATE TABLE drizzle.__drizzle_migrations (id serial PRIMARY KEY, hash text NOT NULL, created_at bigint)',
-    );
-    await client.query('INSERT INTO drizzle.__drizzle_migrations (hash, created_at) VALUES ($1,$2)', [
-      digest(source),
-      initial.when,
-    ]);
-    await client.query('COMMIT');
-  } catch (error) {
-    await client.query('ROLLBACK');
-    throw error;
-  }
-}
 
 /** @param {import('pg').Client} client @param {boolean} duplicate */
 async function legacyRecords(client, duplicate) {
@@ -103,7 +71,12 @@ async function verifyAuthMigrationUpgrade() {
       try {
         const fixture = await withPostgres(context.dsn, context.signal, async (client) => {
           await assertOwnedDatabase(client, context.dsn, context.proofPath);
-          await applyLegacySchema(client);
+          await runMigrations(client, {
+            directory: path.join(ROOT, 'drizzle/migrations'),
+            database: context.dsn.database,
+            signal: context.signal,
+            through: '0000',
+          });
           return legacyRecords(client, duplicate);
         });
         let failed = false;
@@ -196,6 +169,8 @@ async function verifyAuthMigrationUpgrade() {
       }
     });
   }
+  await protocol();
+  await legacyConversion();
 }
 
 module.exports = { verifyAuthMigrationUpgrade };

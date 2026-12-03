@@ -20,7 +20,8 @@ import { PasswordService } from '@libs/auth/password.service';
 import { PasswordServiceAdapter } from '@libs/auth/password-service.adapter';
 import { LoginFailureReason } from '@libs/contracts/auth';
 import { credentialsFor } from '../../apps/auth-service/src/modules/auth/application/auth-policy';
-import { AuthMailPort } from '../../apps/auth-service/src/modules/auth/application/ports/auth-mail.port';
+import { PayloadVault } from '@libs/delivery/payload-vault';
+import { mail as mailRow } from '@libs/database/delivery.schema';
 import { AuthStateTransaction } from '../../apps/auth-service/src/modules/auth/application/ports/auth-state.repository';
 import { AuthStateRepositoryDrizzle } from '../../apps/auth-service/src/modules/auth/infrastructure/repositories/drizzle/auth-state-repository.drizzle';
 import { TokenIssuerService } from '../../apps/auth-service/src/modules/auth/infrastructure/services/token-issuer.service';
@@ -112,7 +113,11 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
   let password: string;
   let initialHash: string;
   const rightApplication = 'm2-auth-right-' + randomUUID().slice(0, 8);
-  const mail: AuthMailPort = { queueMail: async () => {} };
+  const vault = new PayloadVault(
+    new ConfigService({
+      delivery: { payload: { activeKeyId: 'fixture', keys: { fixture: randomBytes(32).toString('base64') } } },
+    }),
+  );
 
   beforeAll(async () => {
     await assertTestDatabaseOwned();
@@ -134,9 +139,9 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
     await Promise.all([leftPool?.end(), rightPool?.end(), monitor?.end()]);
   });
 
-  const repository = (db = left) => new AuthStateRepositoryDrizzle(db);
+  const repository = (db = left) => new AuthStateRepositoryDrizzle(db, vault);
   const login = (state = repository(), passwordPort: PasswordService = passwords) =>
-    new LoginHandler(state, passwordPort, issuer, mail, config);
+    new LoginHandler(state, passwordPort, issuer, config);
   const rotate = (state = repository()) => new RefreshTokensHandler(state, issuer);
 
   async function seedUser(overrides: Partial<typeof user.$inferInsert> = {}) {
@@ -222,7 +227,7 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
       .returning();
     const [configuration] = await left
       .insert(captchaConfig)
-      .values({ templateId: template.id, version: 1, status: 'active' })
+      .values({ templateId: template.id, version: 1, status: 'active', state: 'active', pepperId: 'legacy' })
       .returning();
     const [asset] = await left
       .insert(captchaAsset)
@@ -231,6 +236,8 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
         configId: configuration.id,
         expiresAt,
         storageKey: 'owned/unused',
+        identityVersion: 'legacy',
+        state: 'used',
         answerHash: digestAuthToken(randomUUID()),
         answerNormalizedHash: digestAuthToken(randomUUID()),
         status: 'used',
@@ -280,7 +287,7 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
     firstRun: (state: AuthStateRepositoryDrizzle) => Promise<A>,
     secondRun: (state: AuthStateRepositoryDrizzle) => Promise<B>,
   ): Promise<[A, B]> {
-    const held = new HeldUserRepository(left);
+    const held = new HeldUserRepository(left, vault);
     const first = outcome(firstRun(held));
     let second: Promise<Outcome<B>> | undefined;
     let synchronizationFailed = false;
@@ -528,17 +535,40 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
     const account = await seedUser({ failedLoginAttempts: 4, failedLoginWindowStartedAt: new Date() });
     const firstProof = await seedProof(account.email);
     const secondProof = await seedProof(account.email);
-    const notice = jest.fn<Promise<void>, Parameters<AuthMailPort['queueMail']>>(async () => {});
-    const lockedLogin = (state: AuthStateRepositoryDrizzle) =>
-      new LoginHandler(state, passwords, issuer, { queueMail: notice }, config);
+    const notices = () => left.select({ id: mailRow.id }).from(mailRow).where(eq(mailRow.recipientUserId, account.id));
+    const lockedLogin = (state: AuthStateRepositoryDrizzle) => new LoginHandler(state, passwords, issuer, config);
     const wrongPassword = randomBytes(24).toString('base64url');
+    await monitor.query(
+      "CREATE FUNCTION m3_owned_lock_barrier() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'fixture barrier'; END $$",
+    );
+    await monitor.query(
+      'CREATE TRIGGER m3_owned_lock_barrier BEFORE INSERT ON delivery_outbox FOR EACH ROW EXECUTE FUNCTION m3_owned_lock_barrier()',
+    );
+    try {
+      const denied = await lockedLogin(repository())
+        .execute(new LoginCommand(account.email, wrongPassword, '', '', firstProof.token))
+        .then(
+          () => false,
+          () => true,
+        );
+      expect(denied).toBe(true);
+      const [unchanged] = await left
+        .select({ count: user.failedLoginAttempts, until: user.lockedUntil })
+        .from(user)
+        .where(eq(user.id, account.id));
+      expect(unchanged).toEqual({ count: 4, until: null });
+      expect(await notices()).toHaveLength(0);
+    } finally {
+      await monitor.query('DROP TRIGGER m3_owned_lock_barrier ON delivery_outbox');
+      await monitor.query('DROP FUNCTION m3_owned_lock_barrier()');
+    }
     const results = await race(
       (state) => lockedLogin(state).execute(new LoginCommand(account.email, wrongPassword, '', '', firstProof.token)),
       (state) => lockedLogin(state).execute(new LoginCommand(account.email, wrongPassword, '', '', secondProof.token)),
     );
     expect(results.every((result) => !result.success)).toBe(true);
     expect(results.filter((result) => result.failureReason === LoginFailureReason.ACCOUNT_LOCKED)).toHaveLength(1);
-    expect(notice).toHaveBeenCalledTimes(1);
+    expect(await notices()).toHaveLength(1);
     const [before] = await left
       .select({ count: user.failedLoginAttempts, until: user.lockedUntil })
       .from(user)
@@ -552,7 +582,7 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
     await lockedLogin(repository()).execute(new LoginCommand(account.email, wrongPassword, '', '', secondProof.token));
     const [after] = await left.select({ until: user.lockedUntil }).from(user).where(eq(user.id, account.id));
     expect(after.until?.getTime()).toBe(before.until?.getTime());
-    expect(notice).toHaveBeenCalledTimes(1);
+    expect(await notices()).toHaveLength(1);
   });
 
   it('commits proof consumption on wrong password, but rolls it back on unexpected session insert failure', async () => {

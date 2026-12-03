@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import * as yaml from 'js-yaml';
+import { resolveCaptchaDeployment } from './captcha-deployment';
 import { validateAuthConfiguration } from '../auth/auth-configuration';
 
 type ConfigObject = Record<string, unknown>;
@@ -15,6 +16,12 @@ const DEFAULT_CONFIG_FILENAME = process.env.NODE_ENV === 'test' ? 'config.test.y
 export function loadConfiguration(): ConfigObject {
   const configuration = readConfiguration();
   validateAuthConfiguration(configuration);
+  resolveCaptchaDeployment(configuration.captcha);
+  const delivery = configuration.delivery;
+  if (!delivery || typeof delivery !== 'object' || Array.isArray(delivery))
+    throw new Error('delivery.invalidConfiguration');
+  const enabled = (delivery as ConfigObject).workersEnabled;
+  if (enabled !== undefined && typeof enabled !== 'boolean') throw new Error('delivery.invalidWorkersEnabled');
   return configuration;
 }
 

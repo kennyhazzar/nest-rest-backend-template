@@ -20,7 +20,12 @@ export class UserMapper {
     dto.language = user.language;
     dto.locale = user.locale;
     dto.theme = user.theme;
-    dto.notificationChannels = user.notificationChannels?.filter(isNotificationChannel) ?? null;
+    dto.notificationChannels =
+      user.notificationChannels == null
+        ? null
+        : Array.isArray(user.notificationChannels)
+          ? user.notificationChannels.filter(isNotificationChannel)
+          : [];
     dto.createdAt = user.createdAt;
     dto.updatedAt = user.updatedAt;
 

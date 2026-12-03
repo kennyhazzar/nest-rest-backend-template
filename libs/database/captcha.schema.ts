@@ -1,4 +1,6 @@
 import {
+  type AnyPgColumn,
+  unique,
   boolean,
   index,
   integer,
@@ -68,6 +70,10 @@ export const captchaConfig = pgTable(
   {
     id: uuid('id').primaryKey().defaultRandom(),
     createdAt: timestamp('createdAt', { withTimezone: true }).defaultNow().notNull(),
+    state: text('state', { enum: ['draft', 'preparing', 'ready', 'active', 'retired', 'failed'] }).notNull(),
+    pepperId: varchar('pepperId', { length: 64 }).notNull(),
+    retiredAt: timestamp('retiredAt', { withTimezone: true }),
+    failedAt: timestamp('failedAt', { withTimezone: true }),
     activatedAt: timestamp('activatedAt', { withTimezone: true }),
     templateId: uuid('templateId')
       .notNull()
@@ -78,6 +84,11 @@ export const captchaConfig = pgTable(
     createdByUserId: uuid('createdByUserId').references(() => user.id, { onDelete: 'set null' }),
   },
   (table) => [
+    uniqueIndex('UQ_captcha_config_active')
+      .on(table.templateId)
+      .where(sql`${table.state} = 'active'`),
+    check('CK_captcha_config_state', sql`${table.state} in ('draft','preparing','ready','active','retired','failed')`),
+    check('CK_captcha_config_failure_time', sql`(${table.state} = 'failed') = (${table.failedAt} is not null)`),
     uniqueIndex('UQ_captcha_config_template_version').on(table.templateId, table.version),
     index('IDX_captcha_config_template_status').on(table.templateId, table.status),
   ],
@@ -96,6 +107,16 @@ export const captchaAsset = pgTable(
       .notNull()
       .references(() => captchaConfig.id, { onDelete: 'cascade' }),
     storageKey: text('storageKey').notNull(),
+    identityVersion: text('identityVersion', { enum: ['legacy', 'v2'] }).notNull(),
+    state: text('state', {
+      enum: ['staging', 'available', 'reserved', 'used', 'expired', 'archived', 'abandoned', 'gc_pending'],
+    }).notNull(),
+    slotId: uuid('slotId').references((): AnyPgColumn => captchaBuildSlot.id, { onDelete: 'set null' }),
+    generation: integer('generation').notNull().default(0),
+    contentSHA256: text('contentSHA256'),
+    objectVersionId: text('objectVersionId'),
+    gcDueAt: timestamp('gcDueAt', { withTimezone: true }),
+    gcGeneration: integer('gcGeneration').notNull().default(0),
     answerHash: text('answerHash').notNull(),
     answerNormalizedHash: text('answerNormalizedHash').notNull(),
     difficulty: captchaDifficultyEnum('difficulty').notNull().default('medium'),
@@ -105,6 +126,25 @@ export const captchaAsset = pgTable(
     metadataJson: jsonb('metadataJson').$type<Record<string, unknown>>().notNull().default({}),
   },
   (table) => [
+    uniqueIndex('UQ_captcha_v2_key')
+      .on(table.storageKey)
+      .where(sql`${table.identityVersion} = 'v2'`),
+    unique('UQ_captcha_candidate_generation').on(table.slotId, table.generation),
+    index('IDX_captcha_version_stock')
+      .on(table.configId, table.difficulty, table.expiresAt, table.id)
+      .where(sql`${table.state} = 'available'`),
+    index('IDX_captcha_asset_gc')
+      .on(table.gcDueAt, table.id)
+      .where(sql`${table.state} in ('abandoned','gc_pending','expired','used','archived')`),
+    check(
+      'CK_captcha_asset_state',
+      sql`${table.state} in ('staging','available','reserved','used','expired','archived','abandoned','gc_pending')`,
+    ),
+    check(
+      'CK_captcha_asset_identity',
+      sql`${table.identityVersion} in ('legacy','v2') and (${table.identityVersion} <> 'v2' or (${table.maxUses} = 1 and ${table.contentSHA256} is not null and ${table.contentSHA256} ~ '^[0-9a-f]{64}$'))`,
+    ),
+    check('CK_captcha_generations', sql`${table.generation} >= 0 and ${table.gcGeneration} >= 0`),
     index('IDX_captcha_asset_pool').on(table.templateId, table.difficulty, table.status, table.expiresAt),
     index('IDX_captcha_asset_config').on(table.configId),
   ],
@@ -193,3 +233,55 @@ export const captchaPolicy = pgTable(
   },
   (table) => [uniqueIndex('UQ_captcha_policy_context').on(table.context)],
 );
+
+export const captchaBuildSlot = pgTable(
+  'captcha_build_slot',
+  {
+    id: uuid('id').primaryKey().defaultRandom(),
+    configId: uuid('configId')
+      .notNull()
+      .references(() => captchaConfig.id, { onDelete: 'restrict' }),
+    batchId: uuid('batchId').notNull(),
+    batchSize: integer('batchSize').notNull().default(1),
+    retryFailed: boolean('retryFailed').notNull().default(false),
+    ordinal: integer('ordinal').notNull(),
+    difficulty: captchaDifficultyEnum('difficulty').notNull(),
+    state: text('state', { enum: ['pending', 'claimed', 'done', 'failed', 'cancelled'] })
+      .notNull()
+      .default('pending'),
+    generation: integer('generation').notNull().default(0),
+    owner: uuid('owner'),
+    leaseUntil: timestamp('leaseUntil', { withTimezone: true }),
+    nextCheckAt: timestamp('nextCheckAt', { withTimezone: true }).notNull().defaultNow(),
+    attemptCount: integer('attemptCount').notNull().default(0),
+    winnerAssetId: uuid('winnerAssetId').references((): AnyPgColumn => captchaAsset.id, { onDelete: 'set null' }),
+    createdAt: timestamp('createdAt', { withTimezone: true }).notNull().defaultNow(),
+    finishedAt: timestamp('finishedAt', { withTimezone: true }),
+    reasonCode: varchar('reasonCode', { length: 64 }),
+  },
+  (t) => [
+    unique('UQ_captcha_slot_ordinal').on(t.batchId, t.ordinal),
+    check('CK_captcha_slot_batch_size', sql`${t.batchSize} between 1 and 500 and ${t.ordinal} < ${t.batchSize}`),
+    unique('UQ_captcha_slot_winner').on(t.winnerAssetId),
+    index('IDX_captcha_slot_due')
+      .on(t.nextCheckAt, t.id)
+      .where(sql`${t.state} in ('pending','claimed')`),
+    index('IDX_captcha_slot_stock').on(t.configId, t.difficulty, t.state),
+    check(
+      'CK_captcha_slot_state',
+      sql`${t.state} in ('pending','claimed','done','failed','cancelled') and ${t.ordinal} >= 0 and ${t.attemptCount} >= 0 and ${t.generation} >= 0`,
+    ),
+    check(
+      'CK_captcha_slot_owner',
+      sql`(${t.state} = 'claimed') = (${t.owner} is not null) and (${t.state} = 'claimed') = (${t.leaseUntil} is not null)`,
+    ),
+  ],
+);
+
+export const captchaGcCursor = pgTable('captcha_gc_cursor', {
+  namespace: text('namespace').primaryKey(),
+  ownerId: uuid('ownerId').notNull().defaultRandom(),
+  keyMarker: text('keyMarker'),
+  versionMarker: text('versionMarker'),
+  updatedAt: timestamp('updatedAt', { withTimezone: true }).notNull().defaultNow(),
+});

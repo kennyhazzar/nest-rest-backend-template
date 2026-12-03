@@ -9,6 +9,9 @@ import {
   GetObjectCommand,
   HeadObjectCommand,
   HeadObjectCommandOutput,
+  GetBucketVersioningCommand,
+  ListObjectVersionsCommand,
+  PutObjectCommand,
 } from '@aws-sdk/client-s3';
 import { Upload as MultipartUpload } from '@aws-sdk/lib-storage';
 
@@ -206,13 +209,14 @@ export class FileAdapter {
    * @param path Путь для файла
    * @param VersionId Версия файла в S3
    */
-  async download(path: string, VersionId?: string) {
+  async download(path: string, VersionId?: string, abortSignal?: AbortSignal) {
     return this.s3.send(
       new GetObjectCommand({
         Bucket: this.bucket,
         Key: path,
         VersionId,
       }),
+      { abortSignal },
     );
   }
 
@@ -222,13 +226,42 @@ export class FileAdapter {
    * @param path Путь для файла
    * @param VersionId Версия файла в S3
    */
-  async delete(path: string, VersionId?: string) {
+  async delete(path: string, VersionId?: string, abortSignal?: AbortSignal) {
     return this.s3.send(
       new DeleteObjectCommand({
         Bucket: this.bucket,
         Key: path,
         VersionId,
       }),
+      { abortSignal },
+    );
+  }
+
+  async createObjectOnce(key: string, body: Buffer, contentType: string) {
+    return this.s3.send(
+      new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentType: contentType, IfNoneMatch: '*' }),
+      { abortSignal: AbortSignal.timeout(10_000) },
+    );
+  }
+
+  async bucketVersioning() {
+    return (
+      await this.s3.send(new GetBucketVersioningCommand({ Bucket: this.bucket }), {
+        abortSignal: AbortSignal.timeout(10_000),
+      })
+    ).Status;
+  }
+
+  async listObjectVersions(prefix: string, keyMarker?: string, versionMarker?: string) {
+    return this.s3.send(
+      new ListObjectVersionsCommand({
+        Bucket: this.bucket,
+        Prefix: prefix,
+        KeyMarker: keyMarker,
+        VersionIdMarker: versionMarker,
+        MaxKeys: 100,
+      }),
+      { abortSignal: AbortSignal.timeout(10_000) },
     );
   }
 

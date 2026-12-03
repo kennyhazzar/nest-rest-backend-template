@@ -1,5 +1,18 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsEnum, IsInt, IsObject, IsOptional, IsString, Max, Min, MinLength, MaxLength } from 'class-validator';
+import {
+  IsBoolean,
+  IsUUID,
+  ValidateIf,
+  IsEnum,
+  IsInt,
+  IsObject,
+  IsOptional,
+  IsString,
+  Max,
+  Min,
+  MinLength,
+  MaxLength,
+} from 'class-validator';
 import {
   CaptchaChallengeContext,
   CaptchaDifficulty,
@@ -45,6 +58,13 @@ export class CreateCaptchaConfigBody {
   configJson!: Record<string, unknown>;
 }
 
+export class ActivateCaptchaConfigBody {
+  @ApiProperty({ type: String, format: 'uuid', nullable: true })
+  @ValidateIf((_object, value) => value !== null)
+  @IsUUID()
+  expectedActiveConfigId!: string | null;
+}
+
 export class GenerateCaptchaPreviewBody {
   @ApiPropertyOptional({ minimum: 1, maximum: 10, default: 3 })
   @IsOptional()
@@ -60,6 +80,16 @@ export class GenerateCaptchaPreviewBody {
 }
 
 export class EnqueueCaptchaGenerationBatchBody {
+  @ApiPropertyOptional({ format: 'uuid' })
+  @IsOptional()
+  @IsUUID()
+  requestId?: string;
+
+  @ApiPropertyOptional({ default: false })
+  @IsOptional()
+  @IsBoolean()
+  retryFailed?: boolean;
+
   @ApiPropertyOptional({ minimum: 1, maximum: 500, default: 20 })
   @IsOptional()
   @IsInt()

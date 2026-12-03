@@ -24,16 +24,16 @@
 - Keep HTTP parsing/response configuration in `apps/backend/src/bootstrap.ts`; production and E2E must use the same pipeline.
 - For changed use cases, keep domain/application inputs independent of Fastify and presentation types; bind external I/O through explicit DI tokens. Avoid unrelated architecture rewrites.
 - Synchronize `auth.proto` and its TypeScript interfaces. Proto must be packaged beside compiled contracts in each application's dist tree.
-- Keep migrations, Drizzle snapshots/journal and schema changes consistent. Previously applied migrations are immutable; run migration verification only on disposable databases.
+- Apply new Drizzle SQL through the transactional migration runner and update the journal and snapshots together. Keep the two historical compatibility programs immutable. Run migration and upgrade tests on owned disposable databases. Preserve custom grants, disabled permissions and tombstones during bootstrap.
 - `pnpm build:all` must preserve both application outputs and pass `scripts/verify-build.cjs`, including JSON/HBS/proto and CJS/ESM runtime assets.
-- Mail application/domain contracts must not import transport SDK types. Keep `EmailProvider`, `EmailTemplateRenderer` and the existing `mail` queue payload independent of infrastructure. SMTP acceptance is not delivery; cancellation/timeouts after dispatch can have an unknown outcome and must not imply safe deduplication/retry.
+- Keep mail application/domain contracts independent of SMTP SDK types. Commit each required delivery intent in its business transaction. The mail-v2 queue carries only version, event ID and generation. Preserve fenced claims, payload expiry and distinct accepted, partial and unknown SMTP outcomes.
 - Mail templates are trusted admin/server content. Preserve escaping and JSON-only variables, disable executable helpers/partials/prototype access and MJML includes/config loading. Keep the pre-import MJML configuration guard; size caps do not provide a hostile-template CPU/heap sandbox. Use owned Mailpit/loopback fixtures only, and keep auth runtime tokens/MIME out of snapshots and evidence.
 
 ## Quality and scope
 
 - Close each completed milestone with its checks, any required independent review and an authorized commit before starting the next milestone; avoid accumulating several milestones in one dirty working tree.
 - Typechecks cover production apps/libraries, tests and tooling separately. Fix root causes; do not introduce blanket suppressions, unjustified `any`, or exclusions to hide errors.
-- Component coverage regression is enforced against `test/coverage-baseline.json` for backend, auth-service and libraries. Re-recording a baseline requires an explained, reviewed measurement change; never lower it just to pass.
+- Component coverage regression is enforced against `test/coverage-baseline.json` for backend, auth-service and libraries. New auth work must preserve the reviewed auth-service floors (81.18% statements, 78.34% branches, 74.75% functions, 81.06% lines). Re-recording requires an explained, reviewed measurement.
 - The separate `pnpm test:coverage:strict` objective remains 85% lines and branches. Passing the regression gate does not mean this objective is achieved.
 - Preserve existing user changes. Do not combine dependency major upgrades, feature behavior changes or repository-wide formatting with a baseline fix.
 - Change dependency manifests and the lockfile together only within the approved task scope, using the pinned pnpm version; never hand-edit the lockfile or silently regenerate it during checks.

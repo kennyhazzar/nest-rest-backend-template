@@ -42,6 +42,7 @@ export const userRole = pgTable(
     updatedAt: timestamp('updatedAt', { withTimezone: true }).defaultNow().notNull(),
     deletedAt: timestamp('deletedAt', { withTimezone: true }),
     name: varchar('name', { length: 100 }).notNull().unique(),
+    systemKey: text('systemKey').unique(),
     description: varchar('description', { length: 255 }).default(''),
     type: roleTypeEnum('type').notNull().default('user'),
   },
@@ -103,12 +104,14 @@ export const rolePermission = pgTable(
     updatedAt: timestamp('updatedAt', { withTimezone: true }).defaultNow().notNull(),
     deletedAt: timestamp('deletedAt', { withTimezone: true }),
     roleType: roleTypeEnum('roleType').notNull(),
+    systemKey: text('systemKey').unique(),
     action: actionsEnum('action').notNull(),
     subject: subjectsEnum('subject').notNull(),
     description: varchar('description', { length: 255 }),
     isActive: boolean('isActive').default(true),
   },
   (table) => [
+    unique('UQ_permission_role_action_subject').on(table.roleType, table.action, table.subject),
     index('isactive_role_idx').on(table.isActive, table.roleType),
     index('isactive_role_permission_idx').on(table.isActive, table.roleType, table.action, table.subject),
     index('IDX_role_permission_createdAt').on(table.createdAt),
@@ -131,6 +134,7 @@ export const authSession = pgTable(
   },
   (table) => [
     unique('UQ_auth_session_id_user').on(table.id, table.userId),
+    index('IDX_auth_session_expiry_id').on(table.expiresAt, table.id),
     index('IDX_auth_session_user').on(table.userId),
     check('CK_auth_session_epoch', sql`${table.tokenVersion} >= 1`),
     check('CK_auth_session_expiry', sql`${table.expiresAt} > ${table.createdAt}`),
@@ -162,6 +166,9 @@ export const refresh = pgTable(
       columns: [table.sessionId, table.userId],
       foreignColumns: [authSession.id, authSession.userId],
     }).onDelete('cascade'),
+    index('IDX_refresh_user_all').on(table.userId),
+    index('IDX_refresh_family_all').on(table.sessionId, table.userId),
+    index('IDX_refresh_expiry_id').on(table.expiresAt, table.id),
     uniqueIndex('UQ_refresh_digest').on(table.tokenDigest),
     uniqueIndex('UQ_refresh_live_session')
       .on(table.sessionId)
@@ -220,5 +227,20 @@ export const magicLinkToken = pgTable(
     index('IDX_magic_link_token_createdAt').on(table.createdAt),
     index('IDX_magic_link_token_updatedAt').on(table.updatedAt),
     index('IDX_magic_link_token_deletedAt').on(table.deletedAt),
+  ],
+);
+
+export const templateSeedState = pgTable(
+  'template_seed_state',
+  {
+    id: boolean('id').primaryKey().default(true),
+    mode: text('mode', { enum: ['fresh_pending', 'existing', 'initialized'] }).notNull(),
+    catalogVersion: integer('catalogVersion').notNull().default(0),
+    updatedAt: timestamp('updatedAt', { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check('CK_seed_singleton', sql`${table.id}`),
+    check('CK_seed_mode', sql`${table.mode} in ('fresh_pending','existing','initialized')`),
+    check('CK_seed_version', sql`${table.catalogVersion} >= 0`),
   ],
 );

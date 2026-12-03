@@ -1,3 +1,6 @@
+import { PayloadVault } from '@libs/delivery/payload-vault';
+import { purgeRecoveryPayloads, recordAuthMail } from '@libs/delivery/intent';
+import type { AuthMailPort } from '../../../application/ports/auth-mail.port';
 import { Inject, Injectable } from '@nestjs/common';
 import { and, eq, gt, isNull } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
@@ -41,6 +44,7 @@ class DrizzleAuthTransaction implements AuthStateTransaction {
     private readonly transaction: AuthSqlTransaction,
     private readonly userId: string,
     readonly user: AuthUser | null,
+    private readonly vault: PayloadVault,
   ) {}
 
   async findSessionForUpdate(sessionId: string): Promise<AuthSessionState | null> {
@@ -139,11 +143,20 @@ class DrizzleAuthTransaction implements AuthStateTransaction {
     return rows.length === 1;
   }
 
-  async createRecovery(recovery: Omit<AuthRecoveryState, 'id'>): Promise<void> {
-    await this.transaction.insert(passwordResetToken).values(recovery);
+  async recordMailIntent(intent: Parameters<AuthMailPort['recordMailIntent']>[0]): Promise<void> {
+    await recordAuthMail(this.transaction, intent, this.vault);
+  }
+
+  async createRecovery(recovery: Omit<AuthRecoveryState, 'id'>): Promise<string> {
+    const [row] = await this.transaction
+      .insert(passwordResetToken)
+      .values(recovery)
+      .returning({ id: passwordResetToken.id });
+    return row.id;
   }
 
   async consumeRecovery(id: string): Promise<void> {
+    await purgeRecoveryPayloads(this.transaction, this.userId, id);
     await this.transaction
       .update(passwordResetToken)
       .set({ isUsed: true })
@@ -155,6 +168,7 @@ class DrizzleAuthTransaction implements AuthStateTransaction {
       .update(passwordResetToken)
       .set({ revokedAt: now })
       .where(and(eq(passwordResetToken.userId, this.userId), isNull(passwordResetToken.revokedAt)));
+    await purgeRecoveryPayloads(this.transaction, this.userId);
     if (this.user) {
       await this.transaction
         .update(magicLinkToken)
@@ -166,7 +180,10 @@ class DrizzleAuthTransaction implements AuthStateTransaction {
 
 @Injectable()
 export class AuthStateRepositoryDrizzle extends AuthStateRepository {
-  constructor(@Inject(DRIZZLE_CONNECTION) private readonly db: AuthDatabase) {
+  constructor(
+    @Inject(DRIZZLE_CONNECTION) private readonly db: AuthDatabase,
+    private readonly vault: PayloadVault,
+  ) {
     super();
   }
 
@@ -216,7 +233,7 @@ export class AuthStateRepositoryDrizzle extends AuthStateRepository {
         if (role) current = toUser(locked, role);
       }
       // A denied result intentionally commits; only an unexpected thrown failure rolls back.
-      return operation(new DrizzleAuthTransaction(transaction, userId, current));
+      return operation(new DrizzleAuthTransaction(transaction, userId, current, this.vault));
     });
   }
 }

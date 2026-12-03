@@ -28,3 +28,14 @@ test('a component regression cannot be compensated by improvement in another com
   assert.match(regressions(summarize(raw), baseline).join('\n'), /auth-service.lines/);
   assert.deepEqual(regressions(baseline, baseline), []);
 });
+
+test('one missed auth branch trips the reviewed auth-service regression floor', () => {
+  const { components: baseline } = require('./coverage-baseline.json');
+  const actual = structuredClone(baseline);
+  const branch = actual['auth-service'].branches;
+  branch.covered--;
+  branch.pct = Math.floor((10000 * branch.covered) / branch.total) / 100;
+  const failures = regressions(actual, baseline);
+  assert.equal(failures.length, 1);
+  assert.match(failures[0], /^auth-service\.branches:/);
+});

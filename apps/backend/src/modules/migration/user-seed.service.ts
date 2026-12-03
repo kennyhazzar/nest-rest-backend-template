@@ -1,67 +1,74 @@
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { isStrongPassword } from 'class-validator';
-
-import { RoleType } from '@/enums';
-import { IdType } from '@/interfaces/id.type';
-import { User } from '../users/domain/entities';
 import { PasswordService } from '@libs/auth/password.service';
-import { RolesSeedService } from './roles-seed.service';
-import { UserRepository, UserRoleRepository } from '../users/domain/repositories';
+import { lockIncomingEmail } from '@libs/delivery/intent';
+import { user, userRole } from '@libs/database/users.schema';
+import { RoleType } from '@/enums/role-type.enum';
+import type { SeedTransaction } from './seed-transaction';
 
 @Injectable()
 export class UserSeedService {
-  private readonly logger = new Logger(UserSeedService.name);
-
   constructor(
-    private readonly configService: ConfigService,
-    private readonly userRepository: UserRepository,
-    private readonly userRoleRepository: UserRoleRepository,
-    private readonly rolesSeedService: RolesSeedService,
-    private readonly passwordService: PasswordService,
+    private readonly config: ConfigService,
+    private readonly passwords: PasswordService,
   ) {}
 
-  async seedIfEmpty(): Promise<IdType> {
-    // Initialize roles
-    this.logger.debug('Seeding roles');
-    await this.rolesSeedService.seedRolesIfEmpty();
-
-    // Initialize permissions
-    this.logger.debug('Seeding role permissions');
-    await this.rolesSeedService.seedRolePermissionsIfEmpty();
-
-    // Initialize admin user
-    this.logger.debug('Seeding admin user');
-    const userAdminId = await this.fillAdminUserId();
-
-    return userAdminId;
+  async prepare(fresh: boolean): Promise<{ email: string; hash: string } | undefined> {
+    if (!fresh) return undefined;
+    const password = this.config.getOrThrow<string>('admin.password');
+    if (!isStrongPassword(password, { minLength: 8, minLowercase: 1, minUppercase: 1, minNumbers: 1, minSymbols: 1 })) {
+      throw new Error('admin.passwordWeak');
+    }
+    const email = this.config.getOrThrow<string>('admin.email');
+    return { email, hash: await this.passwords.hashPassword(password) };
   }
 
-  async fillAdminUserId(): Promise<IdType> {
-    const userAdminId = await this.userRepository.findIdWithRoleType(RoleType.ADMIN);
-    if (!userAdminId) {
-      const password = this.configService.getOrThrow<string>('admin.password');
-      if (
-        !isStrongPassword(password, { minLength: 8, minLowercase: 1, minUppercase: 1, minNumbers: 1, minSymbols: 1 })
-      ) {
-        throw new Error('admin.passwordWeak');
-      }
-      const roleAdmin = await this.userRoleRepository.findByType(RoleType.ADMIN);
-      if (!roleAdmin) throw new Error('admin.roleNotFound');
-      const hashedPassword = await this.passwordService.hashPassword(password);
-      const admin = await this.userRepository.create(
-        User.create({
-          email: this.configService.getOrThrow<string>('admin.email'),
-          password: hashedPassword,
-          roleId: roleAdmin.id,
-          surname: 'Super',
-          name: 'Admin',
-          middleName: 'User',
-          verified: true,
-        }),
-      );
-      return admin.id;
-    }
-    return userAdminId;
+  async apply(tx: SeedTransaction, bootstrap?: { email: string; hash: string }): Promise<void> {
+    const [existing] = await tx
+      .select({ id: user.id })
+      .from(user)
+      .innerJoin(userRole, eq(userRole.id, user.roleId))
+      .where(
+        and(
+          eq(userRole.type, RoleType.ADMIN),
+          isNull(userRole.deletedAt),
+          isNull(user.deletedAt),
+          sql`${user.blocked} IS NOT TRUE`,
+          eq(user.verified, true),
+        ),
+      )
+      .limit(1);
+    if (existing) return;
+    if (!bootstrap) throw new Error('BOOTSTRAP_ADMIN_REVIEW');
+    const [role] = await tx
+      .select({ id: userRole.id })
+      .from(userRole)
+      .where(
+        and(
+          eq(userRole.name, 'Administrator'),
+          eq(userRole.systemKey, 'role.admin'),
+          eq(userRole.type, RoleType.ADMIN),
+          isNull(userRole.deletedAt),
+        ),
+      )
+      .limit(1);
+    if (!role) throw new Error('BOOTSTRAP_ADMIN_ROLE_CONFLICT');
+    await lockIncomingEmail(tx, bootstrap.email);
+    const created = await tx
+      .insert(user)
+      .values({
+        email: bootstrap.email,
+        password: bootstrap.hash,
+        roleId: role.id,
+        name: 'Admin',
+        surname: 'Super',
+        middleName: 'User',
+        verified: true,
+      })
+      .onConflictDoNothing()
+      .returning({ id: user.id });
+    if (created.length !== 1) throw new Error('BOOTSTRAP_ADMIN_EMAIL_CONFLICT');
   }
 }

@@ -1,4 +1,4 @@
-import { Inject, Injectable, NotFoundException } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { timingSafeEqual } from 'node:crypto';
 import { and, count, desc, eq, sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
@@ -7,7 +7,6 @@ import * as schema from '@/common/drizzle/schema';
 import {
   CaptchaAsset,
   CaptchaAssetStatus,
-  CaptchaAttempt,
   CaptchaChallenge,
   CaptchaChallengeStatus,
   CaptchaConfig,
@@ -18,10 +17,6 @@ import {
 } from '../../domain/captcha.types';
 import {
   CaptchaRepository,
-  CreateCaptchaAssetData,
-  CreateCaptchaAttemptData,
-  CreateCaptchaChallengeData,
-  CreateCaptchaConfigData,
   CreateCaptchaTemplateData,
   VerifyCaptchaAttemptData,
   VerifyCaptchaAttemptResult,
@@ -31,7 +26,6 @@ type TemplateRow = typeof schema.captchaTemplate.$inferSelect;
 type ConfigRow = typeof schema.captchaConfig.$inferSelect;
 type AssetRow = typeof schema.captchaAsset.$inferSelect;
 type ChallengeRow = typeof schema.captchaChallenge.$inferSelect;
-type AttemptRow = typeof schema.captchaAttempt.$inferSelect;
 
 @Injectable()
 export class CaptchaRepositoryDrizzle extends CaptchaRepository {
@@ -63,19 +57,6 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
     return row ? this.toTemplate(row) : null;
   }
 
-  async nextConfigVersion(templateId: string): Promise<number> {
-    const [row] = await this.db
-      .select({ value: sql<number>`coalesce(max(${schema.captchaConfig.version}), 0) + 1` })
-      .from(schema.captchaConfig)
-      .where(eq(schema.captchaConfig.templateId, templateId));
-    return Number(row?.value ?? 1);
-  }
-
-  async createConfig(data: CreateCaptchaConfigData): Promise<CaptchaConfig> {
-    const [row] = await this.db.insert(schema.captchaConfig).values(data).returning();
-    return this.toConfig(row);
-  }
-
   async listConfigs(templateId: string): Promise<CaptchaConfig[]> {
     const rows = await this.db
       .select()
@@ -94,63 +75,14 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
     const [row] = await this.db
       .select()
       .from(schema.captchaConfig)
-      .where(and(eq(schema.captchaConfig.templateId, templateId), eq(schema.captchaConfig.status, 'active')))
+      .where(and(eq(schema.captchaConfig.templateId, templateId), eq(schema.captchaConfig.state, 'active')))
       .limit(1);
     return row ? this.toConfig(row) : null;
-  }
-
-  async activateConfig(id: string): Promise<CaptchaConfig> {
-    const config = await this.findConfigById(id);
-    if (!config) throw new NotFoundException('captcha.config.notFound');
-
-    await this.db
-      .update(schema.captchaConfig)
-      .set({ status: CaptchaConfigStatus.ARCHIVED })
-      .where(and(eq(schema.captchaConfig.templateId, config.templateId), eq(schema.captchaConfig.status, 'active')));
-
-    const [row] = await this.db
-      .update(schema.captchaConfig)
-      .set({ status: CaptchaConfigStatus.ACTIVE, activatedAt: new Date() })
-      .where(eq(schema.captchaConfig.id, id))
-      .returning();
-    return this.toConfig(row);
-  }
-
-  async createAsset(data: CreateCaptchaAssetData): Promise<CaptchaAsset> {
-    const [row] = await this.db.insert(schema.captchaAsset).values(data).returning();
-    return this.toAsset(row);
   }
 
   async findAssetById(id: string): Promise<CaptchaAsset | null> {
     const [row] = await this.db.select().from(schema.captchaAsset).where(eq(schema.captchaAsset.id, id)).limit(1);
     return row ? this.toAsset(row) : null;
-  }
-
-  async reserveAsset(id: string): Promise<CaptchaAsset | null> {
-    const [row] = await this.db
-      .update(schema.captchaAsset)
-      .set({ status: CaptchaAssetStatus.RESERVED })
-      .where(
-        and(
-          eq(schema.captchaAsset.id, id),
-          eq(schema.captchaAsset.status, CaptchaAssetStatus.AVAILABLE),
-          sql`${schema.captchaAsset.expiresAt} > now()`,
-        ),
-      )
-      .returning();
-    return row ? this.toAsset(row) : null;
-  }
-
-  async markAssetUsed(id: string): Promise<void> {
-    await this.db
-      .update(schema.captchaAsset)
-      .set({ status: CaptchaAssetStatus.USED, usedCount: sql`${schema.captchaAsset.usedCount} + 1` })
-      .where(eq(schema.captchaAsset.id, id));
-  }
-
-  async createChallenge(data: CreateCaptchaChallengeData): Promise<CaptchaChallenge> {
-    const [row] = await this.db.insert(schema.captchaChallenge).values(data).returning();
-    return this.toChallenge(row);
   }
 
   async findChallengeById(id: string): Promise<CaptchaChallenge | null> {
@@ -160,27 +92,6 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
       .where(eq(schema.captchaChallenge.id, id))
       .limit(1);
     return row ? this.toChallenge(row) : null;
-  }
-
-  async completeChallenge(id: string, status: CaptchaChallengeStatus): Promise<CaptchaChallenge> {
-    const [row] = await this.db
-      .update(schema.captchaChallenge)
-      .set({ status, completedAt: new Date() })
-      .where(eq(schema.captchaChallenge.id, id))
-      .returning();
-    return this.toChallenge(row);
-  }
-
-  async incrementChallengeAttempts(id: string): Promise<void> {
-    await this.db
-      .update(schema.captchaChallenge)
-      .set({ attemptsCount: sql`${schema.captchaChallenge.attemptsCount} + 1` })
-      .where(eq(schema.captchaChallenge.id, id));
-  }
-
-  async createAttempt(data: CreateCaptchaAttemptData): Promise<CaptchaAttempt> {
-    const [row] = await this.db.insert(schema.captchaAttempt).values(data).returning();
-    return this.toAttempt(row);
   }
 
   async verifyChallengeAttempt(data: VerifyCaptchaAttemptData): Promise<VerifyCaptchaAttemptResult> {
@@ -203,10 +114,10 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
           .update(schema.captchaChallenge)
           .set({ status, completedAt: now })
           .where(eq(schema.captchaChallenge.id, challenge.id));
-        if (asset && asset.status === 'reserved') {
+        if (asset && asset.state === 'reserved') {
           await tx
             .update(schema.captchaAsset)
-            .set({ status: CaptchaAssetStatus.USED, usedCount: sql`${schema.captchaAsset.usedCount} + 1` })
+            .set({ state: CaptchaAssetStatus.USED, gcDueAt: now, usedCount: sql`${schema.captchaAsset.usedCount} + 1` })
             .where(eq(schema.captchaAsset.id, asset.id));
         }
       };
@@ -218,7 +129,7 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
         await terminal(CaptchaChallengeStatus.FAILED);
         return { status: 'too-many-attempts' };
       }
-      if (!asset || asset.status !== 'reserved' || !challenge.subjectHash) return { status: 'asset-unavailable' };
+      if (!asset || asset.state !== 'reserved' || !challenge.subjectHash) return { status: 'asset-unavailable' };
       const expected = Buffer.from(asset.answerNormalizedHash);
       const supplied = Buffer.from(data.answerHash);
       const success = expected.length === supplied.length && timingSafeEqual(expected, supplied);
@@ -257,12 +168,12 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
   async countAssetsByStatus(): Promise<Array<{ status: string; difficulty: string; count: number }>> {
     const rows = await this.db
       .select({
-        status: schema.captchaAsset.status,
+        status: schema.captchaAsset.state,
         difficulty: schema.captchaAsset.difficulty,
         value: count(),
       })
       .from(schema.captchaAsset)
-      .groupBy(schema.captchaAsset.status, schema.captchaAsset.difficulty);
+      .groupBy(schema.captchaAsset.state, schema.captchaAsset.difficulty);
     return rows.map((row) => ({ status: row.status, difficulty: row.difficulty, count: Number(row.value) }));
   }
 
@@ -288,14 +199,14 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
 
   private toConfig = (row: ConfigRow): CaptchaConfig => ({
     ...row,
-    status: row.status as CaptchaConfigStatus,
+    status: row.state as CaptchaConfigStatus,
     configJson: row.configJson ?? {},
   });
 
   private toAsset = (row: AssetRow): CaptchaAsset => ({
     ...row,
     difficulty: row.difficulty as CaptchaDifficulty,
-    status: row.status as CaptchaAssetStatus,
+    status: row.state as CaptchaAssetStatus,
     metadataJson: row.metadataJson ?? {},
   });
 
@@ -304,6 +215,4 @@ export class CaptchaRepositoryDrizzle extends CaptchaRepository {
     context: row.context as CaptchaChallenge['context'],
     status: row.status as CaptchaChallengeStatus,
   });
-
-  private toAttempt = (row: AttemptRow): CaptchaAttempt => row;
 }

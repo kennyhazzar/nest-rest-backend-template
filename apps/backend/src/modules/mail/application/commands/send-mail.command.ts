@@ -1,16 +1,11 @@
 import { Command } from '@nestjs/cqrs';
-import { MailTemplateType } from '../../domain';
+import { randomUUID } from 'node:crypto';
+import { DirectMail } from '../ports/mail-submission';
 
 export class SendMailCommand extends Command<string> {
-  constructor(
-    public readonly payload: {
-      to: string;
-      subject: string;
-      template: MailTemplateType;
-      context: Record<string, any>;
-      notificationId?: string;
-    },
-  ) {
+  readonly payload: DirectMail;
+  constructor(input: Omit<DirectMail, 'operationId'> & { operationId?: string }) {
     super();
+    this.payload = { ...input, operationId: input.operationId ?? randomUUID() };
   }
 }

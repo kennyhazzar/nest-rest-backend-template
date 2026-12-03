@@ -12,11 +12,17 @@ export enum CaptchaTemplateStatus {
 
 export enum CaptchaConfigStatus {
   DRAFT = 'draft',
+  PREPARING = 'preparing',
+  READY = 'ready',
   ACTIVE = 'active',
-  ARCHIVED = 'archived',
+  RETIRED = 'retired',
+  FAILED = 'failed',
 }
 
 export enum CaptchaAssetStatus {
+  STAGING = 'staging',
+  ABANDONED = 'abandoned',
+  GC_PENDING = 'gc_pending',
   AVAILABLE = 'available',
   RESERVED = 'reserved',
   USED = 'used',
@@ -70,6 +76,7 @@ export interface CaptchaAsset {
   templateId: string;
   configId: string;
   storageKey: string;
+  objectVersionId: string | null;
   answerHash: string;
   answerNormalizedHash: string;
   difficulty: CaptchaDifficulty;

@@ -15,6 +15,20 @@
       "when": 1796151952952,
       "tag": "0001_auth_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1796256000000,
+      "tag": "0002_m3_expand",
+      "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1796256000001,
+      "tag": "0003_m3_enforce",
+      "breakpoints": true
     }
   ]
 }

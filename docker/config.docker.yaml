@@ -89,6 +89,13 @@ cors:
   enabled: true
   credentials: true
 
+delivery:
+  workersEnabled: ${DELIVERY_WORKERS_ENABLED:-true}
+  payload:
+    activeKeyId: '${DELIVERY_ACTIVE_KEY_ID:-v1}'
+    # A JSON object injected by the deployment secret store, with base64-encoded 32-byte values.
+    keys: ${DELIVERY_PAYLOAD_KEYS:?DELIVERY_PAYLOAD_KEYS must contain the delivery keyring}
+
 mailer:
   provider: smtp
   host: mailpit
@@ -113,7 +120,30 @@ observability:
 
 # Required independent HMAC key for CAPTCHA answers and exact account subject binding.
 captcha:
+  pepperId: '${CAPTCHA_PEPPER_ID:-v1}'
+  storageNamespace: '${CAPTCHA_STORAGE_NAMESPACE:?CAPTCHA_STORAGE_NAMESPACE must identify this deployment}'
+  issuanceEnabled: ${CAPTCHA_ISSUANCE_ENABLED:-true}
+  generationEnabled: ${CAPTCHA_GENERATION_ENABLED:-true}
   hashPepper: ${CAPTCHA_HASH_PEPPER:?CAPTCHA_HASH_PEPPER must be a random secret of at least 32 bytes}
   challengeTtlSeconds: 180
   proofTtlSeconds: 180
   maxAttemptsPerChallenge: 2
+
+# Product history in days. Replay/proof eligibility and security minimums also apply.
+retention:
+  refreshHistoryDays: 1
+  sessionHistoryDays: 7
+  recoveryHistoryDays: 7
+  magicHistoryDays: 1
+  proofHistoryDays: 1
+  challengeHistoryDays: 7
+  assetGraceDays: 1
+  buildHistoryDays: 7
+  configHistoryDays: 30
+  outboxHistoryDays: 7
+  attemptHistoryDays: 30
+  mailHistoryDays: 90
+  notificationDeletedDays: 30
+  notificationReadDays: 90
+  notificationUnreadDays: 180
+  operatorHistoryDays: 180

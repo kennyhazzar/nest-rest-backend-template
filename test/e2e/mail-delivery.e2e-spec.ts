@@ -142,28 +142,32 @@ describe('Independent mail subsystem with owned Mailpit (E2E)', () => {
     }
   });
 
-  it.each(['content', 'message'] as const)('retains the legacy notification queue payload with %s', async (field) => {
-    const subject = `mail-queue-${randomUUID()}`;
-    const commands = testApp.app.get(CommandBus);
-    const id = await commands.execute(
-      new SendMailCommand({
-        to: 'notification@example.test',
-        subject,
-        template: MailTemplateType.NOTIFICATION,
-        context: { title: 'Title', [field]: 'Legacy notification body' },
-      }),
-    );
-    const mail = await received(subject);
-    expect(mail.HTML.includes('Legacy notification body')).toBe(true);
-    await waitFor(
-      async () => {
-        const row = await testApp.app.get(MailRepository).findById(id);
-        if (row?.status !== MailStatus.SENT) throw new Error('Transport acceptance has not been persisted yet');
-      },
-      'mail acceptance status',
-      5000,
-    );
-  });
+  it.each(['content', 'message'] as const)(
+    'renders the supported direct notification context with %s through a reference-only job',
+    async (field) => {
+      const subject = `mail-queue-${randomUUID()}`;
+      const commands = testApp.app.get(CommandBus);
+      const id = await commands.execute(
+        new SendMailCommand({
+          to: 'notification@example.test',
+          subject,
+          template: MailTemplateType.NOTIFICATION,
+          context: { title: 'Title', [field]: 'Legacy notification body' },
+        }),
+      );
+      const mail = await received(subject);
+      expect(mail.HTML.includes('Legacy notification body')).toBe(true);
+      await waitFor(
+        async () => {
+          const row = await testApp.app.get(MailRepository).findById(id);
+          if (row?.status !== MailStatus.SMTP_ACCEPTED)
+            throw new Error('Transport acceptance has not been persisted yet');
+        },
+        'mail acceptance status',
+        5000,
+      );
+    },
+  );
 
   it('preserves the auth-service ForgotPassword producer, BullMQ worker and reset template flow', async () => {
     const config = testApp.app.get(ConfigService);

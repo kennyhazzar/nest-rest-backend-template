@@ -1,7 +1,6 @@
 import Redis from 'ioredis';
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { CaptchaDifficulty } from '../../domain/captcha.types';
 import { CaptchaPoolPort, PopCaptchaAssetInput, PushCaptchaAssetInput } from '../../application/ports/captcha.ports';
 
 @Injectable()
@@ -9,33 +8,47 @@ export class RedisCaptchaPool extends CaptchaPoolPort implements OnModuleDestroy
   private readonly redis: Redis;
   private readonly prefix: string;
 
-  constructor(configService: ConfigService) {
+  constructor(config: ConfigService) {
     super();
     this.redis = new Redis({
-      host: configService.getOrThrow<string>('redis.host'),
-      port: Number(configService.getOrThrow<number>('redis.port')),
-      password: configService.get<string>('redis.password') || undefined,
+      host: config.getOrThrow<string>('redis.host'),
+      port: Number(config.getOrThrow('redis.port')),
+      password: config.get<string>('redis.password') || undefined,
+      enableOfflineQueue: false,
+      maxRetriesPerRequest: 0,
+      commandTimeout: 500,
     });
-    this.prefix = configService.get<string>('captcha.redisPrefix', 'captcha');
+    this.redis.on('error', () => {
+      /* Redis membership is advisory; reads fall back to PostgreSQL. */
+    });
+    this.prefix = config.get<string>('captcha.redisPrefix', 'captcha');
   }
 
-  async onModuleDestroy(): Promise<void> {
-    await this.redis.quit();
+  onModuleDestroy(): void {
+    this.redis.disconnect();
   }
 
   async pushAsset(input: PushCaptchaAssetInput): Promise<void> {
-    await this.redis.lpush(this.key(input.templateCode, input.difficulty), input.assetId);
+    const key = this.key(input);
+    await this.redis
+      .multi()
+      .sadd(key, input.assetId)
+      .expire(key, 86400)
+      .exec()
+      .catch(() => undefined);
   }
 
   async popAsset(input: PopCaptchaAssetInput): Promise<string | null> {
-    return this.redis.rpop(this.key(input.templateCode, input.difficulty));
+    const value = await this.redis.spop(this.key(input)).catch(() => null);
+    // A corrupted cache value must not fail the PostgreSQL UUID cast.
+    return value && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(value) ? value : null;
   }
 
-  async getPoolSize(templateCode: string, difficulty: CaptchaDifficulty): Promise<number> {
-    return this.redis.llen(this.key(templateCode, difficulty));
+  getPoolSize(input: PopCaptchaAssetInput): Promise<number> {
+    return this.redis.scard(this.key(input)).catch(() => 0);
   }
 
-  private key(templateCode: string, difficulty: CaptchaDifficulty): string {
-    return `${this.prefix}:pool:${templateCode}:${difficulty}`;
+  private key({ templateId, configId, difficulty }: PopCaptchaAssetInput): string {
+    return [this.prefix, 'pool', 'v2', templateId, configId, difficulty].join(':');
   }
 }

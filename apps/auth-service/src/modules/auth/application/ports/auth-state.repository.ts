@@ -1,3 +1,4 @@
+import type { AuthMailPort } from './auth-mail.port';
 import { AuthUser } from '../../domain/entities/auth-user.entity';
 
 export interface AuthSessionState {
@@ -34,7 +35,7 @@ export type AuthUserMutation = Partial<
 >;
 
 /** Every operation uses the same transaction, after its user row has been locked. */
-export interface AuthStateTransaction {
+export interface AuthStateTransaction extends AuthMailPort {
   readonly user: AuthUser | null;
   findSessionForUpdate(sessionId: string): Promise<AuthSessionState | null>;
   lockAllSessions(): Promise<void>;
@@ -47,7 +48,7 @@ export interface AuthStateTransaction {
   revokeSession(sessionId: string, now: Date): Promise<void>;
   revokeAllSessions(now: Date): Promise<void>;
   consumeLoginProof(tokenDigest: string, subjectHash: string, now: Date): Promise<boolean>;
-  createRecovery(recovery: Omit<AuthRecoveryState, 'id'>): Promise<void>;
+  createRecovery(recovery: Omit<AuthRecoveryState, 'id'>): Promise<string>;
   consumeRecovery(id: string): Promise<void>;
   revokeRecovery(now: Date): Promise<void>;
 }

@@ -30,6 +30,7 @@ import {
 } from '../../application/queries/captcha.queries';
 import {
   CreateCaptchaConfigBody,
+  ActivateCaptchaConfigBody,
   CreateCaptchaTemplateBody,
   EnqueueCaptchaGenerationBatchBody,
   GenerateCaptchaPreviewBody,
@@ -84,8 +85,8 @@ export class AdminCaptchaController {
   @Post('configs/:id/activate')
   @Policy(Actions.UPDATE, Subjects.CAPTCHA_ADMIN)
   @ApiOperation({ summary: 'Activate captcha config and archive previous active config' })
-  activate(@Param('id', ParseUUIDPipe) configId: IdType) {
-    return this.commandBus.execute(new ActivateCaptchaConfigCommand(configId));
+  activate(@Param('id', ParseUUIDPipe) configId: IdType, @Body() body: ActivateCaptchaConfigBody) {
+    return this.commandBus.execute(new ActivateCaptchaConfigCommand(configId, body.expectedActiveConfigId));
   }
 
   @Post('configs/:id/preview')
@@ -106,13 +107,15 @@ export class AdminCaptchaController {
         configId,
         input.count ?? 20,
         input.difficulty ?? CaptchaDifficulty.MEDIUM,
+        input.requestId,
+        input.retryFailed,
       ),
     );
   }
 
   @Get('pools')
   @Policy(Actions.READ, Subjects.CAPTCHA_ADMIN)
-  @ApiOperation({ summary: 'Get Redis captcha pool state' })
+  @ApiOperation({ summary: 'Get authoritative captcha pool stock and cache size' })
   pools() {
     return this.queryBus.execute(new GetCaptchaPoolsQuery());
   }

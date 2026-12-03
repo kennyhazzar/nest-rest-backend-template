@@ -1,8 +1,15 @@
-/**
- * Mail statuses
- */
 export enum MailStatus {
-  PENDING = 'pending',
-  SENT = 'sent',
-  FAILED = 'failed',
+  QUEUED = 'queued',
+  PREPARING = 'preparing',
+  DISPATCHING = 'dispatching',
+  RETRY_WAIT = 'retry_wait',
+  SMTP_ACCEPTED = 'smtp_accepted',
+  SMTP_PARTIAL = 'smtp_partial',
+  OUTCOME_UNKNOWN = 'outcome_unknown',
+  FAILED_PERMANENT = 'failed_permanent',
+  FAILED_EXHAUSTED = 'failed_exhausted',
+  SUPPRESSED = 'suppressed',
+  EXPIRED = 'expired',
+  LEGACY_REPORTED = 'legacy_reported',
+  LEGACY_HOLD = 'legacy_hold',
 }

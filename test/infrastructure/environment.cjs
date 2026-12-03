@@ -105,7 +105,19 @@ function configuration(tier, runId, dsn, containers, authPort) {
         csrfSeed: { name: 'csrf-seed', httpOnly: true, secure: false, sameSite: 'lax', path: '/', maxAgeSeconds: 900 },
       },
     },
-    captcha: { hashPepper: secret(), challengeTtlSeconds: 180, maxAttemptsPerChallenge: 2 },
+    delivery: {
+      workersEnabled: true,
+      payload: { activeKeyId: 'fixture', keys: { fixture: randomBytes(32).toString('base64') } },
+    },
+    captcha: {
+      hashPepper: secret(),
+      pepperId: 'fixture',
+      storageNamespace: runId,
+      issuanceEnabled: true,
+      generationEnabled: true,
+      challengeTtlSeconds: 180,
+      maxAttemptsPerChallenge: 2,
+    },
     mailer: {
       host: '127.0.0.1',
       port: full ? containers.mailpit.ports['1025'] : 0,

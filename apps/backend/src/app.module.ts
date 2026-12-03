@@ -17,6 +17,7 @@ import { NotificationModule } from './modules/notification/notification.module';
 import { HealthModule } from './modules/health/health.module';
 import { MailModule } from './modules/mail/mail.module';
 import { AdminModule } from './modules/admin/admin.module';
+import { RetentionModule } from './modules/retention/retention.module';
 import { CaptchaModule } from './modules/captcha/captcha.module';
 import { I18nModule } from './i18n';
 import { loadConfiguration } from './config/configuration';
@@ -58,6 +59,7 @@ import { CsrfGuard } from './guards/csrf.guard';
     AdminModule,
 
     CaptchaModule,
+    RetentionModule,
   ],
   providers: [
     {

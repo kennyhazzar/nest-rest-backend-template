@@ -1,3 +1,4 @@
+import { lockIncomingEmail, purgeRecoveryPayloads, recordNotification } from '@libs/delivery/intent';
 import { BadRequestException, Inject, Injectable, NotFoundException } from '@nestjs/common';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { and, eq, inArray, isNull, sql, SQL } from 'drizzle-orm';
@@ -182,40 +183,57 @@ export class UserRepositoryDrizzle extends UserRepository {
     return rows[0] ? this.toUser(rows[0].user, rows[0].role) : null;
   }
 
-  async create(domainUser: User): Promise<User> {
-    const [inserted] = await this.db
-      .insert(userTable)
-      .values({
-        id: domainUser.id,
-        email: domainUser.email,
-        forgotConfirmKey: domainUser.forgotConfirmKey,
-        emailConfirmKey: domainUser.emailConfirmKey,
-        verified: domainUser.verified,
-        password: domainUser.password,
-        name: domainUser.name,
-        surname: domainUser.surname,
-        middleName: domainUser.middleName,
-        phone: domainUser.phone,
-        roleId: domainUser.roleId,
-        gender: domainUser.gender as UserRow['gender'],
-        birthday: domainUser.birthday,
-        blocked: domainUser.blocked,
-        failedLoginAttempts: domainUser.failedLoginAttempts,
-        failedLoginWindowStartedAt: domainUser.failedLoginWindowStartedAt,
-        lockedUntil: domainUser.lockedUntil,
-        tokenVersion: domainUser.tokenVersion,
-        country: domainUser.country,
-        language: domainUser.language,
-        locale: domainUser.locale,
-        theme: domainUser.theme as UserRow['theme'],
-      })
-      .returning({ id: userTable.id });
+  async create(domainUser: User, options?: { welcome: true }): Promise<User> {
+    return this.db.transaction(async (tx) => {
+      await lockIncomingEmail(tx, domainUser.email);
+      const [inserted] = await tx
+        .insert(userTable)
+        .values({
+          id: domainUser.id,
+          email: domainUser.email,
+          forgotConfirmKey: domainUser.forgotConfirmKey,
+          emailConfirmKey: domainUser.emailConfirmKey,
+          verified: domainUser.verified,
+          password: domainUser.password,
+          name: domainUser.name,
+          surname: domainUser.surname,
+          middleName: domainUser.middleName,
+          phone: domainUser.phone,
+          roleId: domainUser.roleId,
+          gender: domainUser.gender as UserRow['gender'],
+          birthday: domainUser.birthday,
+          blocked: domainUser.blocked,
+          failedLoginAttempts: domainUser.failedLoginAttempts,
+          failedLoginWindowStartedAt: domainUser.failedLoginWindowStartedAt,
+          lockedUntil: domainUser.lockedUntil,
+          tokenVersion: domainUser.tokenVersion,
+          country: domainUser.country,
+          language: domainUser.language,
+          locale: domainUser.locale,
+          notificationChannels: domainUser.notificationChannels,
+          theme: domainUser.theme as UserRow['theme'],
+        })
+        .returning();
 
-    if (!inserted) throw new BadRequestException('user.failedToSave');
+      if (!inserted) throw new BadRequestException('user.failedToSave');
 
-    const created = await this.findById(inserted.id);
-    if (!created) throw new BadRequestException('user.failedToSave');
-    return created;
+      if (options?.welcome)
+        await recordNotification(
+          tx,
+          {
+            userId: inserted.id,
+            operationId: inserted.id,
+            title: 'Welcome!',
+            content: 'Your account has been created.',
+            type: 'SUCCESS',
+          },
+          'welcome',
+        );
+      const [role] = inserted.roleId
+        ? await tx.select().from(userRoleTable).where(eq(userRoleTable.id, inserted.roleId))
+        : [];
+      return this.toUser(inserted, role);
+    });
   }
 
   async findActiveSessionUser(userId: IdType, sessionId: string): Promise<User | null> {
@@ -249,6 +267,7 @@ export class UserRepositoryDrizzle extends UserRepository {
 
     if (scalarUpdate.tokenVersion !== undefined) throw new BadRequestException('user.auth.credentialStateImmutable');
     return this.db.transaction(async (tx) => {
+      if (scalarUpdate.email !== undefined) await lockIncomingEmail(tx, scalarUpdate.email);
       const [current] = await tx
         .select()
         .from(userTable)
@@ -307,6 +326,7 @@ export class UserRepositoryDrizzle extends UserRepository {
       .update(schema.passwordResetToken)
       .set({ revokedAt: now })
       .where(and(eq(schema.passwordResetToken.userId, userId), isNull(schema.passwordResetToken.revokedAt)));
+    await purgeRecoveryPayloads(tx, userId);
   }
 
   async existsByEmail(email: string): Promise<boolean> {

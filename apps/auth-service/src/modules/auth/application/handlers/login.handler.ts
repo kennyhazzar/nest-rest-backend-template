@@ -1,5 +1,4 @@
 import { randomUUID } from 'node:crypto';
-import { Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { CommandHandler, ICommandHandler } from '@nestjs/cqrs';
 import { PasswordService } from '@libs/auth/password.service';
@@ -20,7 +19,6 @@ import {
 } from '../auth-policy';
 import { AuthStateRepository } from '../ports/auth-state.repository';
 import { AuthTokenIssuer } from '../ports/auth-token-issuer.port';
-import { AuthMailPort } from '../ports/auth-mail.port';
 
 const EMPTY = { accessToken: '', refreshToken: '', csrfToken: '', userId: '', email: '' };
 function denied(reason: LoginFailureReason, lockedUntil = '', requiresCaptcha = false): LoginResponse {
@@ -28,19 +26,16 @@ function denied(reason: LoginFailureReason, lockedUntil = '', requiresCaptcha = 
 }
 interface LoginTransition {
   response: LoginResponse;
-  lockNotice?: { user: AuthUser; until: Date };
 }
 
 @CommandHandler(LoginCommand)
 export class LoginHandler implements ICommandHandler<LoginCommand> {
-  private readonly logger = new Logger(LoginHandler.name);
   private readonly captchaPepper: string;
 
   constructor(
     private readonly state: AuthStateRepository,
     private readonly passwords: PasswordService,
     private readonly issuer: AuthTokenIssuer,
-    private readonly mail: AuthMailPort,
     config: ConfigService,
   ) {
     this.captchaPepper = resolveAuthConfiguration((key) => config.get<unknown>(key)).captchaHashPepper;
@@ -93,10 +88,15 @@ export class LoginHandler implements ICommandHandler<LoginCommand> {
           failedLoginWindowStartedAt: failures ? current.failedLoginWindowStartedAt : now,
           lockedUntil: until,
         });
-        return {
-          response: denied(LoginFailureReason.INVALID_CREDENTIALS, '', attempts >= CAPTCHA_ATTEMPT_THRESHOLD),
-          ...(until ? { lockNotice: { user: current, until } } : {}),
-        };
+        if (until)
+          await transaction.recordMailIntent({
+            purpose: 'lock_alert',
+            userId: current.id,
+            to: current.email,
+            expectedEpoch: current.tokenVersion,
+            lockedUntil: until,
+          });
+        return { response: denied(LoginFailureReason.INVALID_CREDENTIALS, '', attempts >= CAPTCHA_ATTEMPT_THRESHOLD) };
       }
 
       const sessionId = randomUUID();
@@ -141,22 +141,6 @@ export class LoginHandler implements ICommandHandler<LoginCommand> {
       };
     });
 
-    if (result.lockNotice) {
-      try {
-        await this.mail.queueMail({
-          to: result.lockNotice.user.email,
-          subject: 'Security alert: account temporarily locked',
-          template: 'notification',
-          context: {
-            title: 'Account temporarily locked',
-            message: 'Too many failed login attempts. Login has been temporarily locked for security reasons.',
-            lockedUntil: result.lockNotice.until.toISOString(),
-          },
-        });
-      } catch {
-        this.logger.error('AUTH_LOCK_NOTICE_ENQUEUE_FAILED');
-      }
-    }
     return result.response;
   }
 

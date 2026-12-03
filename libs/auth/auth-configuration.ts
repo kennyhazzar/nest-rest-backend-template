@@ -3,6 +3,7 @@ import type { Algorithm } from 'jsonwebtoken';
 import * as ms from 'ms';
 
 import { AuthMode } from './auth-mode.enum';
+import { MAX_CAPTCHA_TTL_SECONDS } from '../common/captcha-deployment';
 
 export type AuthConfigurationGetter = (key: string) => unknown;
 
@@ -133,8 +134,8 @@ export function resolveAuthConfiguration(get: AuthConfigurationGetter): AuthConf
   const access = token(get, 'access');
   const refresh = token(get, 'refresh');
   integer(get('captcha.maxAttemptsPerChallenge'), 2, 'captcha.maxAttemptsPerChallenge', 10);
-  integer(get('captcha.challengeTtlSeconds'), 180, 'captcha.challengeTtlSeconds', 3600);
-  integer(get('captcha.proofTtlSeconds'), 180, 'captcha.proofTtlSeconds', 3600);
+  integer(get('captcha.challengeTtlSeconds'), 180, 'captcha.challengeTtlSeconds', MAX_CAPTCHA_TTL_SECONDS);
+  integer(get('captcha.proofTtlSeconds'), 180, 'captcha.proofTtlSeconds', MAX_CAPTCHA_TTL_SECONDS);
   if (access.durationSeconds > refresh.durationSeconds) return invalid('ACCESS_EXCEEDS_SESSION');
   if (access.secret === refresh.secret) return invalid('DISTINCT_JWT_SECRETS_REQUIRED');
   const mode = get('auth.mode') ?? AuthMode.HYBRID;

@@ -22,7 +22,10 @@ export class CreateCaptchaConfigDraftCommand {
 }
 
 export class ActivateCaptchaConfigCommand {
-  constructor(public readonly configId: string) {}
+  constructor(
+    public readonly configId: string,
+    public readonly expectedActiveConfigId: string | null,
+  ) {}
 }
 
 export class GenerateCaptchaPreviewCommand {
@@ -38,6 +41,8 @@ export class EnqueueCaptchaGenerationBatchCommand {
     public readonly configId: string,
     public readonly count: number,
     public readonly difficulty: CaptchaDifficulty,
+    public readonly requestId?: string,
+    public readonly retryFailed = false,
   ) {}
 }
 

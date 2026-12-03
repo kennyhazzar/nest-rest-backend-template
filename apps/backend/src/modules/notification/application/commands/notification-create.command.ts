@@ -1,20 +1,21 @@
 import { Command } from '@nestjs/cqrs';
-import { IdType } from '@/interfaces/id.type';
+import { randomUUID } from 'node:crypto';
+import type { NotificationDecision } from '@libs/delivery/intent';
 import { NotificationType } from '@/enums/notification-type.enum';
-import { NotificationDto } from '../../presentation/dtos/notification.dto';
 import { NotificationChannel } from '../../domain/enums';
-
 export interface NotificationCreatePayload {
-  userId: IdType;
+  userId: string;
   title: string;
   content: string;
   type?: NotificationType;
   channels?: NotificationChannel[];
-  metadata?: Record<string, any>;
+  metadata?: Record<string, unknown>;
+  operationId?: string;
 }
-
-export class NotificationCreateCommand extends Command<NotificationDto> {
-  constructor(public readonly payload: NotificationCreatePayload) {
+export class NotificationCreateCommand extends Command<NotificationDecision> {
+  readonly operationId: string;
+  constructor(readonly payload: NotificationCreatePayload) {
     super();
+    this.operationId = payload.operationId ?? randomUUID();
   }
 }

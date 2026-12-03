@@ -7,7 +7,7 @@ export abstract class MagicLinkTokenRepository {
   /**
    * Create a new magic link token
    */
-  abstract create(data: Omit<MagicLinkToken, 'id' | 'createdAt'>): Promise<MagicLinkToken>;
+  abstract create(data: Omit<MagicLinkToken, 'id' | 'createdAt'>, secret: string): Promise<MagicLinkToken>;
 
   /**
    * Find a magic link token by token string
@@ -23,11 +23,6 @@ export abstract class MagicLinkTokenRepository {
    * Mark token as used
    */
   abstract markAsUsed(id: string): Promise<void>;
-
-  /**
-   * Delete expired tokens (cleanup)
-   */
-  abstract deleteExpired(): Promise<number>;
 
   /**
    * Delete all tokens for a specific email

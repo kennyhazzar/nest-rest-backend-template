@@ -1,10 +1,7 @@
-export interface QueueMailPayload {
-  to: string;
-  subject: string;
-  template: string;
-  context: Record<string, unknown>;
-}
+import type { AuthMailIntentInput } from '@libs/delivery/auth-mail';
+export type { RecoveryMailIntent, LockMailIntent } from '@libs/delivery/auth-mail';
 
-export abstract class AuthMailPort {
-  abstract queueMail(payload: QueueMailPayload): Promise<void>;
+/** Implemented by the currently locked auth unit of work. */
+export interface AuthMailPort {
+  recordMailIntent(intent: AuthMailIntentInput): Promise<void>;
 }

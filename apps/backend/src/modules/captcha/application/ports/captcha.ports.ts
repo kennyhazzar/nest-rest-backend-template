@@ -8,26 +8,45 @@ export interface PutCaptchaObjectInput {
   metadata?: Record<string, string>;
 }
 
-export abstract class CaptchaAssetStoragePort {
-  abstract putObject(input: PutCaptchaObjectInput): Promise<{ storageKey: string }>;
-  abstract getObjectStream(storageKey: string): Promise<{ stream: Readable; contentType?: string }>;
+export interface CaptchaObject {
+  key: string;
+  version: string | null;
 }
 
-export interface PushCaptchaAssetInput {
-  templateCode: string;
-  difficulty: CaptchaDifficulty;
-  assetId: string;
+export interface ObjectCursor {
+  keyMarker?: string;
+  versionMarker?: string;
+}
+export interface CaptchaObjectPage {
+  objects: (CaptchaObject & { modified: Date })[];
+  next: ObjectCursor;
+}
+
+export abstract class CaptchaAssetStoragePort {
+  abstract objectKey(id: string): string;
+  abstract putObject(input: PutCaptchaObjectInput): Promise<{ version: string | null }>;
+  abstract inspect(key: string, digest: string, version?: string | null): Promise<{ version: string | null } | null>;
+  abstract getObjectStream(
+    storageKey: string,
+    version?: string | null,
+  ): Promise<{ stream: Readable; contentType?: string }>;
+  abstract remove(object: CaptchaObject): Promise<void>;
+  abstract list(cursor: ObjectCursor): Promise<CaptchaObjectPage>;
 }
 
 export interface PopCaptchaAssetInput {
-  templateCode: string;
+  templateId: string;
+  configId: string;
   difficulty: CaptchaDifficulty;
+}
+export interface PushCaptchaAssetInput extends PopCaptchaAssetInput {
+  assetId: string;
 }
 
 export abstract class CaptchaPoolPort {
   abstract pushAsset(input: PushCaptchaAssetInput): Promise<void>;
   abstract popAsset(input: PopCaptchaAssetInput): Promise<string | null>;
-  abstract getPoolSize(templateCode: string, difficulty: CaptchaDifficulty): Promise<number>;
+  abstract getPoolSize(input: PopCaptchaAssetInput): Promise<number>;
 }
 
 export interface GeneratedCaptcha {

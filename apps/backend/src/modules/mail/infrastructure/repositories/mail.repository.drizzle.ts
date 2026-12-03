@@ -1,114 +1,41 @@
-import { BadRequestException, Inject, Injectable, Logger } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { and, eq, isNull } from 'drizzle-orm';
-import { NodePgDatabase } from 'drizzle-orm/node-postgres';
-
+import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { mail } from '@libs/database/delivery.schema';
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
-import { mail, mailTemplate } from '@/common/drizzle/schema';
-import * as schema from '@/common/drizzle/schema';
-import { IdType } from '@/interfaces/id.type';
-import { Mail, MailStatus, MailTemplateType } from '../../domain';
-import { MailRepository } from '../../domain/repositories/mail.repository';
+import { Mail, MailRepository, MailStatus } from '../../domain';
 
-type MailRow = typeof mail.$inferSelect;
-type TemplateRow = typeof mailTemplate.$inferSelect;
-
+function project(row: typeof mail.$inferSelect): Mail {
+  return {
+    id: row.id,
+    to: row.to,
+    subject: row.subject,
+    template: row.templateKey ?? '',
+    status: row.state as MailStatus,
+    attempts: row.attempts ?? 0,
+    createdAt: row.createdAt,
+    sentAt: row.sentAt ?? undefined,
+    errorMessage: row.reasonCode ?? undefined,
+  };
+}
 @Injectable()
 export class MailRepositoryDrizzle extends MailRepository {
-  private readonly logger = new Logger(MailRepositoryDrizzle.name);
-
-  constructor(
-    @Inject(DRIZZLE_CONNECTION)
-    private readonly db: NodePgDatabase<typeof schema>,
-  ) {
+  constructor(@Inject(DRIZZLE_CONNECTION) private readonly db: NodePgDatabase) {
     super();
   }
-
-  async create(value: Omit<Mail, 'id'>): Promise<Mail> {
-    const [template] = await this.db
+  async findById(id: string): Promise<Mail | null> {
+    const [row] = await this.db
       .select()
-      .from(mailTemplate)
-      .where(and(eq(mailTemplate.name, value.template), isNull(mailTemplate.deletedAt)))
-      .limit(1);
-    if (!template) {
-      this.logger.error(`Template not found: ${value.template}`);
-      throw new BadRequestException('mail.templateNotFound');
-    }
-    const [row] = await this.db
-      .insert(mail)
-      .values({
-        to: value.to,
-        subject: value.subject,
-        templateId: template.id,
-        variables: value.context,
-        status: value.status,
-        attempts: value.attempts,
-        sentAt: value.sentAt,
-        errorMessage: value.errorMessage,
-      })
-      .returning();
-    return this.toDomain(row, template);
-  }
-
-  async findById(id: IdType): Promise<Mail | null> {
-    const [row] = await this.db
-      .select({ mail, template: mailTemplate })
       .from(mail)
-      .innerJoin(mailTemplate, eq(mail.templateId, mailTemplate.id))
-      .where(and(eq(mail.id, id), isNull(mail.deletedAt)))
-      .limit(1);
-    return row ? this.toDomain(row.mail, row.template) : null;
+      .where(and(eq(mail.id, id), isNull(mail.deletedAt)));
+    return row ? project(row) : null;
   }
-
   async findByStatus(status: MailStatus): Promise<Mail[]> {
     const rows = await this.db
-      .select({ mail, template: mailTemplate })
+      .select()
       .from(mail)
-      .innerJoin(mailTemplate, eq(mail.templateId, mailTemplate.id))
-      .where(and(eq(mail.status, status), isNull(mail.deletedAt)));
-    return rows.map((row) => this.toDomain(row.mail, row.template));
-  }
-
-  async update(id: IdType, update: Partial<Mail>): Promise<Mail> {
-    await this.db
-      .update(mail)
-      .set({
-        status: update.status,
-        attempts: update.attempts,
-        sentAt: update.sentAt,
-        errorMessage: update.errorMessage,
-        variables: update.context,
-        updatedAt: new Date(),
-      })
-      .where(eq(mail.id, id));
-    const result = await this.findById(id);
-    if (!result) throw new Error('mail.notFound');
-    return result;
-  }
-
-  async delete(id: IdType): Promise<void> {
-    await this.db.update(mail).set({ deletedAt: new Date(), updatedAt: new Date() }).where(eq(mail.id, id));
-  }
-
-  findPendingMails(): Promise<Mail[]> {
-    return this.findByStatus(MailStatus.PENDING);
-  }
-
-  findFailedMails(): Promise<Mail[]> {
-    return this.findByStatus(MailStatus.FAILED);
-  }
-
-  private toDomain(row: MailRow, template: TemplateRow): Mail {
-    return new Mail(
-      row.id,
-      row.to,
-      row.subject,
-      template.name as MailTemplateType,
-      row.variables as Record<string, any>,
-      (row.status ?? MailStatus.PENDING) as MailStatus,
-      row.attempts ?? 0,
-      row.createdAt,
-      row.sentAt ?? undefined,
-      row.errorMessage ?? undefined,
-    );
+      .where(and(eq(mail.state, status), isNull(mail.deletedAt)))
+      .orderBy(mail.createdAt, mail.id);
+    return rows.map(project);
   }
 }

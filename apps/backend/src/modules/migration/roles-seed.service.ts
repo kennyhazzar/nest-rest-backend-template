@@ -1,115 +1,69 @@
-import { Injectable, Logger } from '@nestjs/common';
-import {
-  RolePermissionRepository,
-  RolePermissionCreatePayload,
-  UserRoleRepository,
-} from '@/modules/users/domain/repositories';
-import { rolesConfig, rolePermissionsConfig } from './configs/roles.config';
+import { Injectable } from '@nestjs/common';
+import { and, eq, or } from 'drizzle-orm';
 
-/**
- * Service for seeding roles and permissions
- */
+import { rolePermission, userRole } from '@libs/database/users.schema';
+import { rolePermissionsConfig, rolesConfig } from './configs/roles.config';
+import type { SeedTransaction } from './seed-transaction';
+
 @Injectable()
 export class RolesSeedService {
-  private readonly logger = new Logger(RolesSeedService.name);
+  async apply(tx: SeedTransaction, fresh: boolean): Promise<void> {
+    for (const role of rolesConfig) {
+      const systemKey = 'role.' + role.type;
+      await tx
+        .insert(userRole)
+        .values({ ...role, systemKey })
+        .onConflictDoNothing();
+      const matches = await tx
+        .select({ type: userRole.type, systemKey: userRole.systemKey })
+        .from(userRole)
+        .where(or(eq(userRole.name, role.name), eq(userRole.systemKey, systemKey)));
+      if (
+        matches.length !== 1 ||
+        matches[0].type !== String(role.type) ||
+        (matches[0].systemKey !== null && matches[0].systemKey !== systemKey)
+      ) {
+        throw new Error('SEED_ROLE_IDENTITY_CONFLICT');
+      }
+    }
 
-  constructor(
-    private readonly rolePermissionRepository: RolePermissionRepository,
-    private readonly userRoleRepository: UserRoleRepository,
-  ) {}
-
-  /**
-   * Seed role permissions
-   */
-  async seedRolePermissions(): Promise<void> {
-    try {
-      this.logger.log('Starting to seed role permissions...');
-
-      // Clear existing permissions
-      await this.rolePermissionRepository.deleteAll();
-      this.logger.debug('Cleared existing permissions');
-
-      // Create new permissions
-      const allPermissions: RolePermissionCreatePayload[] = [];
-
-      for (const roleConfig of rolePermissionsConfig) {
-        for (const permission of roleConfig.permissions) {
-          allPermissions.push({
-            roleType: roleConfig.roleType,
-            action: permission.action,
-            subject: permission.subject,
-            description: permission.description,
-            isActive: true,
-          });
+    for (const { roleType, permissions } of rolePermissionsConfig) {
+      for (const item of permissions) {
+        const { action, subject } = item;
+        const systemKey = ['grant', roleType, action, subject].join('.');
+        await tx
+          .insert(rolePermission)
+          .values({ ...item, roleType, systemKey, isActive: fresh })
+          .onConflictDoNothing();
+        const matches = await tx
+          .select({
+            roleType: rolePermission.roleType,
+            action: rolePermission.action,
+            subject: rolePermission.subject,
+            systemKey: rolePermission.systemKey,
+          })
+          .from(rolePermission)
+          .where(
+            or(
+              eq(rolePermission.systemKey, systemKey),
+              and(
+                eq(rolePermission.roleType, roleType),
+                eq(rolePermission.action, action),
+                eq(rolePermission.subject, subject),
+              ),
+            ),
+          );
+        const row = matches[0];
+        if (
+          matches.length !== 1 ||
+          row.roleType !== String(roleType) ||
+          row.action !== String(action) ||
+          row.subject !== String(subject) ||
+          (row.systemKey !== null && row.systemKey !== systemKey)
+        ) {
+          throw new Error('SEED_PERMISSION_IDENTITY_CONFLICT');
         }
       }
-
-      await this.rolePermissionRepository.createMany(allPermissions);
-
-      this.logger.log(
-        `Successfully seeded ${allPermissions.length} permissions for ${rolePermissionsConfig.length} roles`,
-      );
-    } catch (error) {
-      this.logger.error('Failed to seed role permissions:', error);
-      throw error;
-    }
-  }
-
-  /**
-   * Check if seeding is needed
-   */
-  async shouldRolePermissionsSeed(): Promise<boolean> {
-    try {
-      const existingPermissions = await this.rolePermissionRepository.count();
-      const expectedPermissions = rolePermissionsConfig.reduce(
-        (total, roleConfig) => total + roleConfig.permissions.length,
-        0,
-      );
-      return existingPermissions !== expectedPermissions;
-    } catch (error) {
-      this.logger.error('Failed to check if seeding is needed:', error);
-      return true;
-    }
-  }
-
-  /**
-   * Check if roles need seeding
-   */
-  async shouldRoleSeedRoles(): Promise<boolean> {
-    try {
-      const roles = await this.userRoleRepository.find({ limit: 1 });
-      return roles.totalCount === 0;
-    } catch (error) {
-      this.logger.error('Failed to check if role seeding is needed:', error);
-      return true;
-    }
-  }
-
-  /**
-   * Seed roles
-   */
-  async seedRoles(): Promise<void> {
-    await Promise.all(rolesConfig.map((role) => this.userRoleRepository.create(role)));
-
-    // Clear cache after creating roles
-    await this.userRoleRepository.clearCache();
-  }
-
-  /**
-   * Seed roles only if empty
-   */
-  async seedRolesIfEmpty(): Promise<void> {
-    if (await this.shouldRoleSeedRoles()) {
-      await this.seedRoles();
-    }
-  }
-
-  /**
-   * Seed permissions only if empty
-   */
-  async seedRolePermissionsIfEmpty(): Promise<void> {
-    if (await this.shouldRolePermissionsSeed()) {
-      await this.seedRolePermissions();
     }
   }
 }

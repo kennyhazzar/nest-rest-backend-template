@@ -1,12 +1,14 @@
+import { PayloadVault } from '@libs/delivery/payload-vault';
+import { purgeRecoveryPayloads, recordAuthMail } from '@libs/delivery/intent';
 import { ConflictException, Inject, Injectable, NotFoundException } from '@nestjs/common';
-import { and, eq, isNull, lt } from 'drizzle-orm';
+import { and, eq, isNull } from 'drizzle-orm';
 import { digestAuthToken } from '@libs/auth/auth-token';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
 import { passwordResetToken as table } from '@/common/drizzle/schema';
 import * as schema from '@/common/drizzle/schema';
-import { IdType } from '@/interfaces/id.type';
+
 import { PasswordResetToken } from '../../../domain/entities/password-reset-token.entity';
 import { PasswordResetTokenRepository } from '../../../domain/repositories/password-reset-token.repository';
 
@@ -17,11 +19,15 @@ export class PasswordResetTokenRepositoryDrizzle extends PasswordResetTokenRepos
   constructor(
     @Inject(DRIZZLE_CONNECTION)
     private readonly db: NodePgDatabase<typeof schema>,
+    private readonly vault: PayloadVault,
   ) {
     super();
   }
 
-  async create(token: Omit<PasswordResetToken, 'id' | 'createdAt'>): Promise<PasswordResetToken> {
+  async create(
+    token: Omit<PasswordResetToken, 'id' | 'createdAt'>,
+    delivery: { recipient: string; secret: string },
+  ): Promise<PasswordResetToken> {
     return this.db.transaction(async (tx) => {
       const [user] = await tx
         .select()
@@ -31,12 +37,27 @@ export class PasswordResetTokenRepositoryDrizzle extends PasswordResetTokenRepos
       if (!user) throw new NotFoundException('user.notFound');
       // The recipient was read with this epoch by the admin-reset application handler.
       // A completed email/security change must not upgrade a stale recipient snapshot to a valid new-epoch token.
-      if (token.tokenVersion !== user.tokenVersion) throw new ConflictException('user.auth.credentialStateChanged');
+      if (token.tokenVersion !== user.tokenVersion || delivery.recipient !== user.email)
+        throw new ConflictException('user.auth.credentialStateChanged');
       await tx
         .update(table)
         .set({ revokedAt: new Date() })
         .where(and(eq(table.userId, user.id), isNull(table.revokedAt)));
+      await purgeRecoveryPayloads(tx, user.id);
       const [row] = await tx.insert(table).values(token).returning();
+      await recordAuthMail(
+        tx,
+        {
+          purpose: 'recovery_admin',
+          userId: user.id,
+          to: user.email,
+          expectedEpoch: user.tokenVersion,
+          recoveryId: row.id,
+          expiresAt: row.expiresAt,
+          token: delivery.secret,
+        },
+        this.vault,
+      );
       return this.toDomain(row);
     });
   }
@@ -48,14 +69,6 @@ export class PasswordResetTokenRepositoryDrizzle extends PasswordResetTokenRepos
       .where(eq(table.tokenDigest, digestAuthToken(token)))
       .limit(1);
     return row ? this.toDomain(row) : null;
-  }
-
-  async markUsed(id: IdType): Promise<void> {
-    await this.db.update(table).set({ isUsed: true }).where(eq(table.id, id));
-  }
-
-  async deleteExpired(): Promise<void> {
-    await this.db.delete(table).where(lt(table.expiresAt, new Date()));
   }
 
   private toDomain(row: Row): PasswordResetToken {

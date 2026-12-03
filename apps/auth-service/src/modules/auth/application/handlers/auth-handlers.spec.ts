@@ -33,9 +33,9 @@ describe('Authoritative auth application transitions', () => {
     const f = authFixture();
     return {
       ...f,
-      login: new LoginHandler(f.state, f.passwords, f.issuer, f.mail, f.config),
+      login: new LoginHandler(f.state, f.passwords, f.issuer, f.config),
       refresh: new RefreshTokensHandler(f.state, f.issuer),
-      forgot: new ForgotPasswordHandler(f.state, f.issuer, f.mail, f.config),
+      forgot: new ForgotPasswordHandler(f.state, f.issuer),
       reset: new ResetPasswordHandler(f.state, f.passwords),
       change: new ChangePasswordHandler(f.state, f.passwords, f.issuer),
       logout: new LogoutHandler(f.state, f.issuer),
@@ -63,7 +63,7 @@ describe('Authoritative auth application transitions', () => {
     if (kind === 'locked') f.user.lockedUntil = new Date(Date.now() + 60_000);
     expect((await f.login.execute(f.loginCommand)).failureReason).toBe(reason);
     expect(f.passwords.verifyPassword).not.toHaveBeenCalled();
-    expect(f.mail.queueMail).not.toHaveBeenCalled();
+    expect(f.state.transaction.recordMailIntent).not.toHaveBeenCalled();
   });
 
   it('requires a real proof at the threshold before password verification', async () => {
@@ -114,27 +114,24 @@ describe('Authoritative auth application transitions', () => {
     f.state.current!.failedLoginWindowStartedAt = new Date();
     f.passwords.verifyPassword.mockResolvedValue(false);
     f.state.transaction.consumeLoginProof.mockResolvedValue(true);
-    f.mail.queueMail.mockImplementation(async () => {
+    f.state.transaction.recordMailIntent.mockImplementation(async () => {
       expect(f.state.current!.failedLoginAttempts).toBe(5);
       expect(f.state.current!.lockedUntil).toBeInstanceOf(Date);
     });
     await f.login.execute(new LoginCommand(f.user.email, 'unit-password', '', '', 'proof'));
-    expect(f.mail.queueMail).toHaveBeenCalledTimes(1);
+    expect(f.state.transaction.recordMailIntent).toHaveBeenCalledTimes(1);
     expect(f.state.current!.lockedUntil!.getTime() - Date.now()).toBeGreaterThan(1_790_000);
   });
 
-  it('keeps security state if a lock email enqueue fails', async () => {
+  it('fails closed if recording a lock notice fails', async () => {
     const f = fixture();
     f.state.current!.failedLoginAttempts = 4;
     f.state.current!.failedLoginWindowStartedAt = new Date();
     f.passwords.verifyPassword.mockResolvedValue(false);
     f.state.transaction.consumeLoginProof.mockResolvedValue(true);
-    f.mail.queueMail.mockRejectedValue(new Error('sensitive transport context'));
-    expect((await f.login.execute(new LoginCommand(f.user.email, 'unit-password', '', '', 'proof'))).success).toBe(
-      false,
-    );
-    expect(f.state.current!.failedLoginAttempts).toBe(5);
-    expect(Logger.prototype.error).toHaveBeenCalledWith('AUTH_LOCK_NOTICE_ENQUEUE_FAILED');
+    f.state.transaction.recordMailIntent.mockRejectedValue(new Error('sensitive transport context'));
+    await expect(f.login.execute(new LoginCommand(f.user.email, 'unit-password', '', '', 'proof'))).rejects.toThrow();
+    expect(f.issuer.issueTokens).not.toHaveBeenCalled();
   });
 
   it('starts a new fixed window after expiration and counts passwordless accounts', async () => {
@@ -255,17 +252,17 @@ describe('Authoritative auth application transitions', () => {
     const f = fixture();
     f.state.snapshot = null;
     expect(await f.forgot.execute(new ForgotPasswordCommand(f.user.email))).toEqual({ success: true, userId: '' });
-    expect(f.mail.queueMail).not.toHaveBeenCalled();
+    expect(f.state.transaction.recordMailIntent).not.toHaveBeenCalled();
   });
 
-  it('stores only recovery digest and tolerates post-commit mail failure', async () => {
+  it('preserves the uniform public result when the intent transaction fails', async () => {
     const f = fixture();
-    f.mail.queueMail.mockRejectedValue(new Error('unit mail failure'));
+    f.state.transaction.recordMailIntent.mockRejectedValue(new Error('unit mail failure'));
     expect((await f.forgot.execute(new ForgotPasswordCommand(f.user.email))).success).toBe(true);
     const recovery = f.state.transaction.createRecovery.mock.calls[0][0];
     expect(/^[a-f0-9]{64}$/.test(recovery.tokenDigest)).toBe(true);
     expect(recovery.tokenVersion).toBe(1);
-    expect(Logger.prototype.error).toHaveBeenCalledWith('AUTH_RECOVERY_ENQUEUE_FAILED');
+    expect(Logger.prototype.error).toHaveBeenCalledWith('AUTH_RECOVERY_INTENT_FAILED');
   });
 
   it('does not send a current-epoch recovery link to a stale email snapshot', async () => {
@@ -274,14 +271,14 @@ describe('Authoritative auth application transitions', () => {
     const result = await f.forgot.execute(new ForgotPasswordCommand(f.user.email));
     expect(result.success).toBe(true);
     expect(f.state.transaction.createRecovery).not.toHaveBeenCalled();
-    expect(f.mail.queueMail).not.toHaveBeenCalled();
+    expect(f.state.transaction.recordMailIntent).not.toHaveBeenCalled();
   });
 
   it('does not hide unexpected recovery persistence failure as success', async () => {
     const f = fixture();
     f.state.transaction.createRecovery.mockRejectedValue(new Error('unit database failure'));
     await expect(f.forgot.execute(new ForgotPasswordCommand(f.user.email))).rejects.toThrow('unit database failure');
-    expect(f.mail.queueMail).not.toHaveBeenCalled();
+    expect(f.state.transaction.recordMailIntent).not.toHaveBeenCalled();
   });
 
   function recovery(f: ReturnType<typeof fixture>) {

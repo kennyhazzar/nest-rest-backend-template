@@ -101,6 +101,7 @@ describe('UserCreateHandler', () => {
           roleId: mockInput.roleId,
           verified: true,
         }),
+        { welcome: true },
       );
       expect(result).toEqual(UserMapper.toDto(createdUser));
     });

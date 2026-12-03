@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
 import { ServiceUnavailableException } from '@nestjs/common';
 import { and, count, desc, eq } from 'drizzle-orm';
@@ -14,9 +14,11 @@ import { PasswordService } from '@libs/auth/password.service';
 import { RoleType } from '@libs/contracts/users/role-type.enum';
 import * as schema from '../../apps/backend/src/common/drizzle/schema';
 import { AuthGatewayPort } from '../../apps/backend/src/modules/users/domain/services/auth-gateway.port';
+import { RetentionService } from '../../apps/backend/src/modules/retention/retention.service';
 import { UserRepository } from '../../apps/backend/src/modules/users/domain/repositories/user.repository';
 import {
   CaptchaHashingPort,
+  CaptchaAssetStoragePort,
   CaptchaPoolPort,
 } from '../../apps/backend/src/modules/captcha/application/ports/captcha.ports';
 import { CaptchaAnswerNormalizer } from '../../apps/backend/src/modules/captcha/domain/services/captcha-answer-normalizer.service';
@@ -149,6 +151,31 @@ describe('M2 real HTTP pipeline, compiled auth RPC and authoritative stores', ()
       .statusCode;
   }
 
+  async function receivedRecoveryToken(recipient: string): Promise<string> {
+    const base = process.env.TEST_MAILPIT_HTTP_URL;
+    if (!base || !/^http:\/\/127\.0\.0\.1:\d+$/.test(base)) throw new Error('OWNED_MAILPIT_REQUIRED');
+    let token: string | undefined;
+    await waitFor(
+      async (signal) => {
+        const list = await fetch(base + '/api/v1/messages', { signal });
+        if (!list.ok) throw new Error('MAILPIT_LIST_UNAVAILABLE');
+        const body = (await list.json()) as { messages: Array<{ ID: string; To: Array<{ Address: string }> }> };
+        for (const row of body.messages.filter((item) => item.To.some((to) => to.Address === recipient))) {
+          const response = await fetch(base + '/api/v1/message/' + encodeURIComponent(row.ID), { signal });
+          if (!response.ok) throw new Error('MAILPIT_MESSAGE_UNAVAILABLE');
+          const message = (await response.json()) as { HTML: string; Text: string };
+          token = (message.HTML + ' ' + message.Text).match(/\/reset-password\?token=([a-f0-9]{64})\b/i)?.[1];
+          if (token) return;
+        }
+        throw new Error('RECOVERY_SUBMISSION_PENDING');
+      },
+      'owned recovery mail',
+      45_000,
+    );
+    if (!token) throw new Error('OWNED_RECOVERY_TOKEN_REQUIRED');
+    return token;
+  }
+
   async function challenge(subject: string, context = CaptchaChallengeContext.LOGIN) {
     const code = `owned-${randomUUID()}`;
     const answer = randomBytes(8).toString('hex');
@@ -160,23 +187,44 @@ describe('M2 real HTTP pipeline, compiled auth RPC and authoritative stores', ()
       .returning();
     const [configuration] = await db
       .insert(schema.captchaConfig)
-      .values({ templateId: template.id, version: 1, status: 'active', configJson: {} })
-      .returning();
-    const [asset] = await db
-      .insert(schema.captchaAsset)
       .values({
         templateId: template.id,
-        configId: configuration.id,
-        storageKey: `owned/${randomUUID()}.svg`,
-        answerHash,
-        answerNormalizedHash: answerHash,
-        expiresAt: new Date(Date.now() + 300_000),
-        status: 'available',
+        version: 1,
+        state: 'active',
+        pepperId: testApp.app.get(ConfigService).getOrThrow<string>('captcha.pepperId'),
+        configJson: {},
       })
       .returning();
-    await testApp.app
-      .get(CaptchaPoolPort)
-      .pushAsset({ templateCode: code, difficulty: CaptchaDifficulty.MEDIUM, assetId: asset.id });
+    const id = randomUUID();
+    const storage = testApp.app.get(CaptchaAssetStoragePort);
+    const key = storage.objectKey(id);
+    const image = Buffer.from(`<svg xmlns="http://www.w3.org/2000/svg"><text>${answer}</text></svg>`);
+    const checksum = createHash('sha256').update(image).digest('hex');
+    await db.insert(schema.captchaAsset).values({
+      id,
+      templateId: template.id,
+      configId: configuration.id,
+      storageKey: key,
+      answerHash,
+      answerNormalizedHash: answerHash,
+      expiresAt: new Date(Date.now() + 300_000),
+      identityVersion: 'v2',
+      state: 'staging',
+      contentSHA256: checksum,
+    });
+    const object = await storage.putObject({ key, body: image, contentType: 'image/svg+xml' });
+    expect(await storage.inspect(key, checksum, object.version)).toEqual(object);
+    const [asset] = await db
+      .update(schema.captchaAsset)
+      .set({ state: 'available', objectVersionId: object.version })
+      .where(eq(schema.captchaAsset.id, id))
+      .returning();
+    await testApp.app.get(CaptchaPoolPort).pushAsset({
+      templateId: template.id,
+      configId: configuration.id,
+      difficulty: CaptchaDifficulty.MEDIUM,
+      assetId: asset.id,
+    });
     const created = await send(client(false), 'POST', '/api/v1/captcha/challenges', {
       context,
       subject,
@@ -525,6 +573,45 @@ describe('M2 real HTTP pipeline, compiled auth RPC and authoritative stores', ()
     expect(await me(three.tokens.accessToken)).toBe(401);
   });
 
+  it('retains a signed near-expiry predecessor across concurrent cleanup and detects family replay', async () => {
+    const user = await account();
+    const first = await login(user);
+    const sibling = await login(user);
+    const signed = verify(first.tokens.refreshToken, auth().refresh.secret, {
+      algorithms: [auth().refresh.jwtAlgorithm],
+    });
+    if (!isAuthTokenClaims(signed, 'refresh')) throw new Error('OWNED_REFRESH_CLAIMS_REQUIRED');
+    await db
+      .update(schema.authSession)
+      .set({ expiresAt: new Date(Date.now() + 90_000) })
+      .where(eq(schema.authSession.id, signed.sid));
+    const rotate = (token: string) => send(first.browser, 'POST', '/api/v1/auth/refresh', { refreshToken: token });
+    const near = await rotate(first.tokens.refreshToken);
+    expect(near.statusCode).toBe(201);
+    const predecessor = near.json<{ data: TokenPair }>().data.refreshToken;
+    const claims = verify(predecessor, auth().refresh.secret, { algorithms: [auth().refresh.jwtAlgorithm] });
+    if (!isAuthTokenClaims(claims, 'refresh')) throw new Error('OWNED_REFRESH_CLAIMS_REQUIRED');
+    const remaining = claims.exp - Math.floor(Date.now() / 1000);
+    expect(remaining > 0 && remaining <= 90).toBe(true);
+    const successor = await rotate(predecessor);
+    expect(successor.statusCode).toBe(201);
+    const replicas = [new RetentionService(db, config), new RetentionService(db, config)];
+    try {
+      const [replay] = await Promise.all([rotate(predecessor), ...replicas.map((replica) => replica.sweep())]);
+      // The public M2 contract reports a known, revoked refresh token as forbidden.
+      expect(replay.statusCode).toBe(403);
+      const [history] = await db
+        .select({ consumedAt: schema.refresh.consumedAt })
+        .from(schema.refresh)
+        .where(eq(schema.refresh.tokenDigest, digestAuthToken(predecessor)));
+      expect(history?.consumedAt instanceof Date).toBe(true);
+      expect(await me(successor.json<{ data: TokenPair }>().data.accessToken)).toBe(401);
+      expect(await me(sibling.tokens.accessToken)).toBe(200);
+    } finally {
+      await Promise.all(replicas.map((replica) => replica.onModuleDestroy()));
+    }
+  });
+
   it('uses current PG role/block/email epochs even when Redis holds a stale positive version', async () => {
     const administrator = await account(RoleType.ADMIN);
     const target = await account(RoleType.ADMIN);
@@ -660,10 +747,9 @@ describe('M2 real HTTP pipeline, compiled auth RPC and authoritative stores', ()
       .where(eq(schema.mail.to, user.email))
       .orderBy(desc(schema.mail.createdAt))
       .limit(1);
-    const resetUrl = (mail?.variables as { resetUrl?: string } | undefined)?.resetUrl;
-    if (!resetUrl) throw new Error('OWNED_RECOVERY_MAIL_CONTEXT_REQUIRED');
-    const token = new URL(resetUrl).searchParams.get('token');
-    if (!token) throw new Error('OWNED_RECOVERY_TOKEN_REQUIRED');
+    expect(mail?.purpose).toBe('recovery_user');
+    expect(Object.hasOwn(mail?.variables ?? {}, 'resetUrl')).toBe(false);
+    const token = await receivedRecoveryToken(user.email);
     const finalPassword = `${randomBytes(20).toString('base64url')}!C7`;
     expect(
       (await send(client(false), 'POST', '/api/v1/auth/reset-password', { token, newPassword: finalPassword }))
@@ -821,6 +907,7 @@ describe('M2 real HTTP pipeline, compiled auth RPC and authoritative stores', ()
       ).statusCode,
     ).toBe(401);
     const valid = await solve(await challenge(user.email));
+    await testApp.app.get(RetentionService).sweep();
     expect((await login(user, client(false), { captchaProof: valid })).response.statusCode).toBe(201);
     // Supplied proof is still checked after success resets the failed count.
     expect(

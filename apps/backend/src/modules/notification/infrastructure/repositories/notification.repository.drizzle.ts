@@ -1,5 +1,7 @@
+import { recordNotification, type NotificationInput } from '@libs/delivery/intent';
+import { mail } from '@libs/database/delivery.schema';
 import { Inject, Injectable } from '@nestjs/common';
-import { and, count, desc, eq, isNull, lte, or, sql } from 'drizzle-orm';
+import { and, count, desc, eq, isNull } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
@@ -22,28 +24,32 @@ export class NotificationRepositoryDrizzle extends NotificationRepository {
     super();
   }
 
-  async create(value: Omit<Notification, 'id' | 'createdAt' | 'updatedAt' | 'deletedAt'>): Promise<Notification> {
-    const [row] = await this.db
-      .insert(notification)
-      .values({
-        userId: value.userId,
-        title: value.title,
-        content: value.content,
-        type: value.type,
-        channel: value.channel,
-        status: value.status,
-        attempts: value.attempts,
-        nextAttemptAt: value.nextAttemptAt,
-        sentAt: value.sentAt,
-        failedAt: value.failedAt,
-        errorMessage: value.errorMessage,
-        isRead: value.isRead,
-        metadata: value.metadata,
-      })
-      .returning();
-    return this.toDomain(row);
+  createIntent(input: NotificationInput) {
+    return this.db.transaction((tx) => recordNotification(tx, input));
   }
 
+  async deliveryOutcome(id: string): Promise<string | null> {
+    const [row] = await this.db
+      .select({ state: notification.state, mail: mail.state })
+      .from(notification)
+      .leftJoin(mail, eq(mail.notificationId, notification.id))
+      .where(eq(notification.id, id));
+    if (!row) return null;
+    if (row.state !== 'linked') return row.state;
+    switch (row.mail) {
+      case 'queued':
+      case 'preparing':
+      case 'retry_wait':
+        return 'pending';
+      case 'dispatching':
+        return 'processing';
+      case 'failed_permanent':
+      case 'failed_exhausted':
+        return 'failed';
+      default:
+        return row.mail;
+    }
+  }
   async findById(id: IdType): Promise<Notification | null> {
     const [row] = await this.db
       .select()
@@ -57,14 +63,22 @@ export class NotificationRepositoryDrizzle extends NotificationRepository {
     const [row] = await this.db
       .select()
       .from(notification)
-      .where(and(eq(notification.id, id), eq(notification.userId, userId), isNull(notification.deletedAt)))
+      .where(
+        and(
+          eq(notification.id, id),
+          eq(notification.userId, userId),
+          eq(notification.state, 'visible'),
+          isNull(notification.deletedAt),
+        ),
+      )
       .limit(1);
     return row ? this.toDomain(row) : null;
   }
 
   async findByUserId(userId: IdType, options?: NotificationFilterOptions): Promise<Notifications> {
     const conditions = [eq(notification.userId, userId), isNull(notification.deletedAt)];
-    conditions.push(eq(notification.channel, options?.channel ?? NotificationChannel.IN_APP));
+    conditions.push(eq(notification.channel, NotificationChannel.IN_APP), eq(notification.state, 'visible'));
+    if (options?.channel) conditions.push(eq(notification.channel, options.channel));
     if (options?.isRead !== undefined) conditions.push(eq(notification.isRead, options.isRead));
     const where = and(...conditions);
 
@@ -90,22 +104,6 @@ export class NotificationRepositoryDrizzle extends NotificationRepository {
     );
   }
 
-  async findPendingForDispatch(limit: number, now: Date = new Date()): Promise<Notification[]> {
-    const rows = await this.db
-      .select()
-      .from(notification)
-      .where(
-        and(
-          eq(notification.status, NotificationDeliveryStatus.PENDING),
-          isNull(notification.deletedAt),
-          or(isNull(notification.nextAttemptAt), lte(notification.nextAttemptAt, now)),
-        ),
-      )
-      .orderBy(notification.createdAt)
-      .limit(limit);
-    return rows.map((row) => this.toDomain(row));
-  }
-
   async getUnreadCount(userId: IdType): Promise<number> {
     const [{ value }] = await this.db
       .select({ value: count() })
@@ -114,6 +112,7 @@ export class NotificationRepositoryDrizzle extends NotificationRepository {
         and(
           eq(notification.userId, userId),
           eq(notification.channel, NotificationChannel.IN_APP),
+          eq(notification.state, 'visible'),
           eq(notification.isRead, false),
           isNull(notification.deletedAt),
         ),
@@ -121,43 +120,18 @@ export class NotificationRepositoryDrizzle extends NotificationRepository {
     return value;
   }
 
-  async markDispatchSent(id: IdType, sentAt: Date = new Date()): Promise<boolean> {
-    const rows = await this.db
-      .update(notification)
-      .set({
-        status: NotificationDeliveryStatus.SENT,
-        sentAt,
-        failedAt: null,
-        errorMessage: null,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(notification.id, id), isNull(notification.deletedAt)))
-      .returning({ id: notification.id });
-    return rows.length > 0;
-  }
-
-  async markDispatchFailed(id: IdType, errorMessage: string, nextAttemptAt: Date | null): Promise<boolean> {
-    const status = nextAttemptAt ? NotificationDeliveryStatus.PENDING : NotificationDeliveryStatus.FAILED;
-    const rows = await this.db
-      .update(notification)
-      .set({
-        status,
-        attempts: sql`${notification.attempts} + 1`,
-        nextAttemptAt,
-        failedAt: status === NotificationDeliveryStatus.FAILED ? new Date() : null,
-        errorMessage,
-        updatedAt: new Date(),
-      })
-      .where(and(eq(notification.id, id), isNull(notification.deletedAt)))
-      .returning({ id: notification.id });
-    return rows.length > 0;
-  }
-
   async markAsRead(id: IdType, userId: IdType): Promise<boolean> {
     const rows = await this.db
       .update(notification)
       .set({ isRead: true, updatedAt: new Date() })
-      .where(and(eq(notification.id, id), eq(notification.userId, userId), isNull(notification.deletedAt)))
+      .where(
+        and(
+          eq(notification.id, id),
+          eq(notification.userId, userId),
+          eq(notification.state, 'visible'),
+          isNull(notification.deletedAt),
+        ),
+      )
       .returning({ id: notification.id });
     return rows.length > 0;
   }
@@ -166,18 +140,47 @@ export class NotificationRepositoryDrizzle extends NotificationRepository {
     const rows = await this.db
       .update(notification)
       .set({ isRead: true, updatedAt: new Date() })
-      .where(and(eq(notification.userId, userId), eq(notification.isRead, false), isNull(notification.deletedAt)))
+      .where(
+        and(
+          eq(notification.userId, userId),
+          eq(notification.isRead, false),
+          eq(notification.state, 'visible'),
+          isNull(notification.deletedAt),
+        ),
+      )
       .returning({ id: notification.id });
     return rows.length;
   }
 
   async delete(id: IdType, userId: IdType): Promise<boolean> {
-    const rows = await this.db
-      .update(notification)
-      .set({ deletedAt: new Date(), updatedAt: new Date() })
-      .where(and(eq(notification.id, id), eq(notification.userId, userId), isNull(notification.deletedAt)))
-      .returning({ id: notification.id });
-    return rows.length > 0;
+    return this.db.transaction(async (tx) => {
+      await tx.select({ id: schema.user.id }).from(schema.user).where(eq(schema.user.id, userId)).for('update');
+      const [row] = await tx
+        .select()
+        .from(notification)
+        .where(
+          and(
+            eq(notification.id, id),
+            eq(notification.userId, userId),
+            eq(notification.state, 'visible'),
+            isNull(notification.deletedAt),
+          ),
+        )
+        .for('update');
+      if (!row) return false;
+      // Both channel rows describe the same notification. A user deletion also withdraws a still-unsent linked email.
+      await tx
+        .update(notification)
+        .set({ deletedAt: new Date(), updatedAt: new Date() })
+        .where(
+          and(
+            eq(notification.userId, userId),
+            row.operationId ? eq(notification.operationId, row.operationId) : eq(notification.id, id),
+            isNull(notification.deletedAt),
+          ),
+        );
+      return true;
+    });
   }
 
   private toDomain(row: NotificationRow): Notification {

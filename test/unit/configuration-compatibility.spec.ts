@@ -75,6 +75,20 @@ describe('YAML configuration compatibility', () => {
   });
 
   it.each([
+    ['captcha', { pepperId: '' }, 'captcha.invalidConfiguration'],
+    ['captcha', { storageNamespace: '../other' }, 'captcha.invalidConfiguration'],
+    ['captcha', { issuanceEnabled: 'false' }, 'captcha.invalidConfiguration'],
+    ['captcha', { generationEnabled: 1 }, 'captcha.invalidConfiguration'],
+    ['captcha', { challengeTtlSeconds: 3601 }, 'AUTH_CONFIG_POSITIVE_INTEGER_SECONDS:captcha.challengeTtlSeconds'],
+    ['delivery', { workersEnabled: 'false' }, 'delivery.invalidWorkersEnabled'],
+  ] as const)('rejects invalid %s deployment controls before startup', (section, changes, error) => {
+    const config = createAuthTestConfiguration();
+    config[section] = { ...(config[section] as Record<string, unknown>), ...changes };
+    writeFileSync(join(directory, 'configuration.yaml'), JSON.stringify(config));
+    expect(() => loadConfiguration()).toThrow(error);
+  });
+
+  it.each([
     'config.yaml.example',
     'config.test.yaml.example',
     'config.production.yaml.example',
@@ -87,6 +101,8 @@ describe('YAML configuration compatibility', () => {
       // Shadow every referenced environment variable. Existing credentials never enter the fixture.
       for (const [name] of environment) delete process.env[name];
       for (const match of substitutions) if (match[2] === ':?') process.env[match[1]] = randomBytes(32).toString('hex');
+      process.env.DELIVERY_PAYLOAD_KEYS = JSON.stringify({ v1: randomBytes(32).toString('base64') });
+      process.env.CAPTCHA_STORAGE_NAMESPACE = 'fixture';
       writeFileSync(join(directory, 'configuration.yaml'), source);
       const loaded = loadConfiguration();
       const policy = resolveAuthConfiguration((key) =>

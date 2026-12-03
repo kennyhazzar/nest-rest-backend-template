@@ -82,7 +82,10 @@ export class FakeAuthState extends AuthStateRepository {
     revokeSession: jest.fn<Promise<void>, Parameters<AuthStateTransaction['revokeSession']>>(async () => {}),
     revokeAllSessions: jest.fn<Promise<void>, [Date]>(async () => {}),
     consumeLoginProof: jest.fn<Promise<boolean>, [string, string, Date]>(async () => false),
-    createRecovery: jest.fn<Promise<void>, Parameters<AuthStateTransaction['createRecovery']>>(async () => {}),
+    createRecovery: jest.fn<Promise<string>, Parameters<AuthStateTransaction['createRecovery']>>(async () =>
+      randomUUID(),
+    ),
+    recordMailIntent: jest.fn<Promise<void>, Parameters<AuthMailPort['recordMailIntent']>>(async () => {}),
     consumeRecovery: jest.fn<Promise<void>, [string]>(async () => {}),
     revokeRecovery: jest.fn<Promise<void>, [Date]>(async () => {}),
   };
@@ -134,8 +137,5 @@ export function authFixture() {
     validateAccessToken: jest.fn<JwtPayloadApp | null, [string]>(() => ({ ...claims, typ: 'access' })),
     generateRecoveryToken: jest.fn(() => randomBytes(32).toString('hex')),
   };
-  const mail: jest.Mocked<AuthMailPort> = {
-    queueMail: jest.fn<Promise<void>, Parameters<AuthMailPort['queueMail']>>(async () => {}),
-  };
-  return { state, user, claims, session, passwords, issuer, mail, config: authTestConfiguration() };
+  return { state, user, claims, session, passwords, issuer, config: authTestConfiguration() };
 }

@@ -50,7 +50,7 @@ export class UserCreateHandler implements ICommandHandler<UserCreateCommand> {
       verified: true,
     });
 
-    const created = await this.userRepository.create(user);
+    const created = await this.userRepository.create(user, { welcome: true });
     this.logger.log(`User created: userId=${created.id} email=${created.email} roleId=${created.roleId ?? 'none'}`);
 
     // Publish UserCreatedEvent for other modules to react (e.g., notifications)

@@ -1,6 +1,6 @@
 # Authentication and session contract
 
-Backend owns REST, cookie/CSRF presentation and feature authorization. Auth-service owns password verification, token issuance and authentication state transitions. PostgreSQL owns account, session, credential epoch and permission state. Redis remains a cache/queue/CAPTCHA-pool dependency and cannot make an old credential current.
+Backend owns REST, cookie/CSRF presentation and feature authorization. Auth-service owns password verification, token issuance and authentication state transitions. PostgreSQL owns account, session, credential epoch and permission state. Redis supplies transport and CAPTCHA inventory hints and cannot make an old credential current.
 
 ## Client transport
 
@@ -55,7 +55,7 @@ The failed-login window is fixed at 15 minutes. CAPTCHA becomes mandatory at 3 f
 
 Challenge verification locks current pending state and atomically checks expiration/attempt bounds, records one attempt and applies one terminal/asset transition. Success produces an expiring opaque proof. Its digest is bound to the exact account email identity and LOGIN purpose; auth-service consumes it inside the final protected login transaction. It is not a trusted REST boolean. A proof covers one credential attempt, including an incorrect password. Unexpected DB failure rolls back consumption. Email identity is case-sensitive as in the existing database; this release does not merge or normalize existing accounts.
 
-Recovery secrets use Node crypto and digest storage. Reset consumption, credential change and revocation commit together. Forgot-password responds uniformly for missing/ineligible accounts and mail enqueue failure; this does not promise constant response timing or durable delivery. Queue/mail persistence still contains recovery URLs needed for delivery. Digest storage in auth tables does not remove that residual exposure; access control, retention, transactional outbox and delivery recovery remain separate work.
+Auth-service stores a digest of each recovery token. The same transaction records its delivery intent and stores the short-lived rendering secret as authenticated ciphertext. BullMQ carries only the event reference. Changing credentials, using the token or superseding a recovery invalidates the old intent. The mail worker checks recipient, epoch and expiry before SMTP. Recovery issuance and SMTP acceptance are distinct events. See [data recovery operations](data-recovery.md).
 
 Magic-link request-side code remains dormant. There is no registered public request/consume endpoint or login RPC; do not treat its table/template as an available authentication method. Administrative account creation still performs its existing backend hash; the interactive login/change/reset credential work remains in auth-service.
 
@@ -72,7 +72,7 @@ This changes authentication contracts and requires a coordinated deployment.
 
 Migration `0001_auth_sessions` preserves legacy row identities and converts raw refresh/reset/dormant magic values to SHA256 digests with PostgreSQL's built-in SHA256. Legacy refresh rows receive already revoked session rows; user epochs advance once, and old reset/magic records are marked used. **All existing sessions must sign in again; old reset links must be requested again.** SID-less access tokens cannot be mapped safely to one device's revocation identity. This is explicit invalidation, not silent row deletion.
 
-Preserve an existing strong CAPTCHA pepper when upgrading. Replacing the old development fallback, or rotating a pepper, invalidates the answer hashes of precomputed assets. Before reopening browser login, plan controlled archival/regeneration of the affected pool with the new pepper; this migration does not silently clear Redis/assets or repair pool versions. Existing challenges without the new exact subject binding must be recreated and fail closed. Pool recovery/version coordination remains separate work; a fresh installation has no legacy pool to migrate.
+Keep the deployment pepper and its public generation identifier together. During rotation, close generation and issuance, allow live challenges to finish verification and live proofs to expire or be consumed, then roll both services to the new generation together. Refill and activate verified stock before reopening. See [data recovery operations](data-recovery.md).
 
 The migration fails closed before mutation if duplicate legacy refresh secrets prevent its unique-digest constraint. Resolve duplicate history through an operator-reviewed plan; no automatic deletion/deduplication occurs. No raw bearer values belong in diagnostics. Large tables require measuring update/DDL lock impact before production rollout.
 
@@ -83,7 +83,7 @@ Deployment order:
 3. Apply the forward migration, install matching validated configuration, then deploy both matching apps.
 4. Sign in, bootstrap browser CSRF and verify revocation/refresh/recovery on the target environment.
 
-The new migration has an explicit transaction, while migration tracking/coordination still uses the existing runner. A crash after migration commit but before the tracking insert remains a runner limitation; distributed migration locks, global transactional runner and seeding safety are separate work. Rolling code back does not restore raw secrets or epochs. Use a compatible forward repair/restore plan, not an automatic down migration.
+The runner preserves the historical bytes of `0001_auth_sessions` and includes its SQL and tracking in a single transaction on the migration lock owner. Existing databases with mismatched history require operator reconciliation. Old binaries cannot restore raw credentials or reverse epoch changes. Follow the [upgrade and restore procedure](data-recovery.md).
 
 ## Regression checks
 

@@ -29,24 +29,24 @@
     },
     "auth-service": {
       "statements": {
-        "total": 462,
-        "covered": 0,
-        "pct": 0
+        "total": 542,
+        "covered": 440,
+        "pct": 81.18
       },
       "branches": {
-        "total": 295,
-        "covered": 0,
-        "pct": 0
+        "total": 471,
+        "covered": 369,
+        "pct": 78.34
       },
       "functions": {
-        "total": 57,
-        "covered": 0,
-        "pct": 0
+        "total": 103,
+        "covered": 77,
+        "pct": 74.75
       },
       "lines": {
-        "total": 435,
-        "covered": 0,
-        "pct": 0
+        "total": 486,
+        "covered": 394,
+        "pct": 81.06
       }
     },
     "libs": {

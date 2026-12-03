@@ -1,6 +1,6 @@
 import { Inject, Injectable } from '@nestjs/common';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
-import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
 import * as schema from '@/common/drizzle/schema';
@@ -136,13 +136,14 @@ export class RolePermissionRepositoryDrizzle extends RolePermissionRepository {
   }
 
   async deleteByRoleType(roleType: RoleType): Promise<void> {
-    await this.db
-      .delete(rolePermissionTable)
-      .where(eq(rolePermissionTable.roleType, roleType as RolePermissionRow['roleType']));
-  }
-
-  async deleteAll(): Promise<void> {
-    await this.db.delete(rolePermissionTable);
+    const role = eq(rolePermissionTable.roleType, roleType);
+    await this.db.transaction(async (tx) => {
+      await tx
+        .update(rolePermissionTable)
+        .set({ isActive: false, deletedAt: sql`now()`, updatedAt: sql`now()` })
+        .where(and(role, isNotNull(rolePermissionTable.systemKey), isNull(rolePermissionTable.deletedAt)));
+      await tx.delete(rolePermissionTable).where(and(role, isNull(rolePermissionTable.systemKey)));
+    });
   }
 
   async count(): Promise<number> {

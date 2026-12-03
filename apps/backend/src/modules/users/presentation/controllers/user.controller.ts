@@ -25,6 +25,8 @@ import {
 import { CommandBus, QueryBus } from '@nestjs/cqrs';
 
 import type { IdType } from '@/interfaces/id.type';
+import { channelsFor } from '@libs/delivery/intent';
+import { NotificationChannel } from '@/modules/notification/domain/enums';
 import { Actions } from '@/enums/actions.enum';
 import { RoleType } from '@/enums/role-type.enum';
 import { Subjects } from '@/enums/subjects.enum';
@@ -54,6 +56,11 @@ import {
   UserUpdateNotificationChannelsCommand,
 } from '../../application/commands';
 import { UsersGetQuery, UserGetByIdQuery } from '../../application/queries';
+
+function effectiveChannels(preferences: unknown): NotificationChannel[] {
+  const enabled = new Set<string>(channelsFor(preferences));
+  return Object.values(NotificationChannel).filter((channel) => enabled.has(channel));
+}
 
 @ApiTags('users')
 @Controller()
@@ -169,7 +176,7 @@ export class UserController {
   @ApiOkResponse({ type: NotificationPreferencesDto })
   async getNotificationPreferences(@CurrentUserId() userId: IdType): Promise<NotificationPreferencesDto> {
     const user = await this.queryBus.execute<UserDto>(new UserGetByIdQuery(userId));
-    return { channels: user.notificationChannels ?? [] };
+    return { channels: effectiveChannels(user.notificationChannels) };
   }
 
   @Put('users/me/notification-preferences')
@@ -181,7 +188,8 @@ export class UserController {
     @CurrentUserId() userId: IdType,
     @Body() input: UpdateNotificationPreferencesBody,
   ): Promise<NotificationPreferencesDto> {
-    await this.commandBus.execute(new UserUpdateNotificationChannelsCommand(userId, input.channels));
-    return { channels: input.channels };
+    const channels = effectiveChannels(input.channels);
+    await this.commandBus.execute(new UserUpdateNotificationChannelsCommand(userId, channels));
+    return { channels };
   }
 }
