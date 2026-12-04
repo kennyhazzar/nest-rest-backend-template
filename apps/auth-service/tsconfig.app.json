@@ -4,7 +4,8 @@
     "declaration": false,
     "types": ["node"],
     "rootDir": "../..",
-    "outDir": "../../dist/apps/auth-service"
+    "outDir": "../../dist/apps/auth-service",
+    "esModuleInterop": false
   },
   "include": ["src/**/*", "../../libs/**/*"],
   "exclude": ["node_modules", "dist", "test", "**/*spec.ts"]

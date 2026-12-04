@@ -1,0 +1,5 @@
+/** @overload @param {string} value @returns {string} */
+/** @overload @param {number} value @returns {number} */
+/** @param {string | number | boolean} value */
+const identity = (value) => value;
+identity(true);

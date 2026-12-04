@@ -5,7 +5,8 @@
     "rootDir": ".",
     "noEmit": true,
     "incremental": false,
-    "types": ["node", "jest"]
+    "types": ["node", "jest"],
+    "esModuleInterop": false
   },
   "include": ["apps/**/*.spec.ts", "libs/**/*.spec.ts", "test/**/*.ts", "test/**/*.mts", "test/**/*.cts"]
 }

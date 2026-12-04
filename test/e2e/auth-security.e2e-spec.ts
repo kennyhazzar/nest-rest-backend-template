@@ -5,7 +5,8 @@ import { and, count, desc, eq } from 'drizzle-orm';
 import { Client } from 'pg';
 import { sign, verify } from 'jsonwebtoken';
 import Redis from 'ioredis';
-import * as supertest from 'supertest';
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- Static import of an export-equals callable under the CommonJS emitter.
+import supertest = require('supertest');
 
 import { AuthMode } from '@libs/auth/auth-mode.enum';
 import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';

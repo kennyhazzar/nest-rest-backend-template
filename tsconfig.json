@@ -2,7 +2,7 @@
   "compilerOptions": {
     "ignoreDeprecations": "6.0",
     "module": "commonjs",
-    "esModuleInterop": false,
+    "esModuleInterop": true,
     "isolatedModules": true,
     "declaration": true,
     "removeComments": true,
@@ -24,12 +24,8 @@
     "noImplicitAny": false,
     "strictBindCallApply": false,
     "noFallthroughCasesInSwitch": false,
-    "paths": {
-      "@/*": ["./apps/backend/src/*"],
-      "@/unit/*": ["./test/unit/*"],
-      "@libs/*": ["./libs/*"]
-    }
+    "paths": { "@/*": ["./apps/backend/src/*"], "@/unit/*": ["./test/unit/*"], "@libs/*": ["./libs/*"] }
   },
   "include": ["apps/**/*", "libs/**/*", "test/**/*", "scripts/**/*", "*.ts", "*.cts", "*.mts", "*.cjs", "*.mjs"],
-  "exclude": ["eslint.config.mjs", "node_modules", "dist", "coverage", ".tmp"]
+  "exclude": ["node_modules", "dist", "coverage", ".tmp"]
 }

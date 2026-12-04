@@ -5,8 +5,29 @@
     "declaration": false,
     "noEmit": true,
     "incremental": false,
-    "types": ["node"]
+    "types": ["node"],
+    "esModuleInterop": false
   },
-  "include": ["apps/backend/scripts/**/*", "scripts/**/*", "test/**/*.cjs", "*.ts", "*.cts", "*.mts", "*.cjs", "*.mjs"],
+  "include": [
+    "apps/backend/scripts/**/*",
+    "scripts/**/*",
+    "test/**/*.cjs",
+    "*.ts",
+    "*.cts",
+    "*.mts",
+    "*.cjs",
+    "*.mjs",
+    "apps/**/*.js",
+    "apps/**/*.cjs",
+    "apps/**/*.mjs",
+    "apps/**/*.jsx",
+    "libs/**/*.js",
+    "libs/**/*.cjs",
+    "libs/**/*.mjs",
+    "libs/**/*.jsx",
+    "test/**/*.js",
+    "test/**/*.mjs",
+    "test/**/*.jsx"
+  ],
   "exclude": ["node_modules", "dist", "coverage", ".tmp"]
 }

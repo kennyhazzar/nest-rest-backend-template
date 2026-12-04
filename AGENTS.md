@@ -33,6 +33,9 @@
 
 - Close each completed milestone with its checks, any required independent review and an authorized commit before starting the next milestone; avoid accumulating several milestones in one dirty working tree.
 - Typechecks cover production apps/libraries, tests and tooling separately. Fix root causes; do not introduce blanket suppressions, unjustified `any`, or exclusions to hide errors.
+- Use the four named typecheck scripts. The first three select the native TypeScript compiler. Tooling, JavaScript/JSDoc, Nest emit and ts-jest require the legacy TypeScript API. Preserve the JS overload regression and the existing coverage measurement.
+- Keep both lint scope guards in the canonical check, including verification of actual type-aware execution. New TS/MTS/CTS sources in apps, libs and test must pass them before Git tracking. Keep standalone Prettier checks and the explicit fix command. Run the tooling regressions when changing native packages or their reporting formats.
+- Read the applicable decisions in `docs/adr/` before changing a subsystem. Store accepted ADRs alongside their implementation and update them when the implementation changes the decision.
 - Component coverage regression is enforced against `test/coverage-baseline.json` for backend, auth-service and libraries. New auth work must preserve the reviewed auth-service floors (81.18% statements, 78.34% branches, 74.75% functions, 81.06% lines). Re-recording requires an explained, reviewed measurement.
 - The separate `pnpm test:coverage:strict` objective remains 85% lines and branches. Passing the regression gate does not mean this objective is achieved.
 - Preserve existing user changes. Do not combine dependency major upgrades, feature behavior changes or repository-wide formatting with a baseline fix.

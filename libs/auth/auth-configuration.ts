@@ -1,6 +1,7 @@
 import { isIP } from 'node:net';
 import type { Algorithm } from 'jsonwebtoken';
-import * as ms from 'ms';
+// eslint-disable-next-line @typescript-eslint/no-require-imports -- Static import of an export-equals callable under the CommonJS emitter.
+import ms = require('ms');
 
 import { AuthMode } from './auth-mode.enum';
 import { MAX_CAPTCHA_TTL_SECONDS } from '../common/captcha-deployment';
