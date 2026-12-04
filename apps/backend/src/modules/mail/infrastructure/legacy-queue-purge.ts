@@ -50,8 +50,7 @@ export async function purgeLegacyQueues(
   requirePurge(config.get('delivery.workersEnabled') === false);
   const connection = BullmqModuleOptions(config).connection;
   requirePurge(connection && 'db' in connection && connection.db === request.database);
-  // Queue registry membership alone is not ownership. The operator must independently provision the cutover marker in the exclusive deployment DB.
-  const client = new Redis({
+  const redisOptions = {
     host: config.getOrThrow<string>('redis.host'),
     port: config.getOrThrow<number>('redis.port'),
     password: config.get<string>('redis.password') || undefined,
@@ -60,13 +59,16 @@ export async function purgeLegacyQueues(
     commandTimeout: 5000,
     maxRetriesPerRequest: 1,
     retryStrategy: () => null,
-  });
-  const queues = legacyQueues.map(
-    (name) => new Queue(name, { prefix: request.prefix, connection, skipMetasUpdate: true }),
-  );
+  };
+  const client = new Redis(redisOptions);
+  const queues: Queue[] = [];
   let removed = 0;
-  const preflight = async (queue: Queue) => {
+  // The operator provisions this marker independently in the exclusive deployment DB.
+  const checkOwner = async () => {
     requirePurge((await client.get(request.prefix + ':m3-cutover-owner')) === request.deploymentId);
+  };
+  const preflight = async (queue: Queue) => {
+    await checkOwner();
     // BullMQ can return an empty list when CLIENT LIST is unsupported. Require real Redis client inspection explicitly.
     requirePurge(typeof (await client.client('LIST')) === 'string');
     requirePurge(
@@ -76,7 +78,14 @@ export async function purgeLegacyQueues(
     );
   };
   try {
-    for (const queue of queues) await preflight(queue);
+    await checkOwner();
+    for (const name of legacyQueues) {
+      const queue = new Queue(name, { prefix: request.prefix, connection: redisOptions, skipMetasUpdate: true });
+      queues.push(queue);
+      // Closing while BullMQ's startup INFO is in flight can emit an error after close() resolves.
+      await queue.waitUntilReady();
+      await preflight(queue);
+    }
     for (const queue of queues) {
       await queue.pause();
       for (let batch = 0; batch < 1000; batch++) {
