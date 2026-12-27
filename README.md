@@ -50,7 +50,7 @@ NestJS REST API template with CQRS, CASL authorization, cookie/JWT authenticatio
 | Authorization       | `@casl/ability` (RBAC, permission-based)                            |
 | Queues              | BullMQ over Redis (`@nestjs/bullmq`)                                |
 | Object storage      | S3-compatible (`nestjs-s3`, `@aws-sdk/client-s3`) — MinIO locally    |
-| Mail                | Own `EmailProvider` + Nodemailer 10 SMTP; separate Handlebars/MJML renderer |
+| Mail                | Own `EmailProvider` + Nodemailer 10 SMTP; HTML and Handlebars templates |
 | Logging             | `nestjs-pino` (Pino), optional Graylog/Elasticsearch transports     |
 | Config              | `@nestjs/config` + custom YAML loader with `${VAR}` env substitution |
 | Validation          | `class-validator` / `class-transformer`                             |
@@ -145,7 +145,7 @@ config.test.yaml.example      # reference; the disposable runner generates the a
 
 ## Quick start
 
-The pinned M1/M1.1 baseline uses **Node.js 22.23.5** from `.nvmrc` and **pnpm 11.29.0** with integrity pinned in `package.json#packageManager`. Use Docker Desktop with its Linux Engine, or Docker Engine on Linux, for infrastructure tests and the development stack. Other Node versions allowed by `engines` are not the pinned CI baseline.
+The pinned baseline uses **Node.js 22.24.0** from `.nvmrc` and **pnpm 11.29.0** with integrity pinned in `package.json#packageManager`. Use Docker Desktop with its Linux Engine, or Docker Engine on Linux, for infrastructure tests and the development stack. Other Node versions allowed by `engines` are not the pinned CI baseline.
 
 ```bash
 corepack enable
@@ -295,11 +295,11 @@ Compose already provides `mailpit:1025` and its loopback web UI at `http://127.0
 
 `EmailTemplateRenderer` is a separate application port. It loads an active `mail_template` record; nonempty DB `content` takes precedence, otherwise it reads the packaged `options/templates/<identifier>.hbs`. Callers pass an identifier, never a path. Identifiers use lowercase letters/digits and hyphens, beginning with a letter. The DB subject remains the existing fallback when the queued subject is empty; it is not interpolated by the transport.
 
-Packaged templates are `welcome`, `notification`, `reset-password` and `magic-link-login`. Reset/magic-link fallbacks previously were missing despite real producers; they now use the unchanged `resetUrl`/`loginUrl` and `expiryMinutes` payloads. Welcome requires `userName`, `appName`, `loginUrl`, `year`. Notification accepts the existing `title` plus `content`, or lockout `message`. The typed variable map is in `email-template-renderer.ts`; arbitrary DB template data is still validated at runtime. Contact/OAuth enum values have no packaged fallbacks or active producers added here: provide trusted DB content before using them, otherwise missing templates fail closed.
+Packaged templates are `welcome`, `notification`, `reset-password` and `magic-link-login`. The reset and dormant magic-link fallbacks use the `resetUrl`/`loginUrl` and `expiryMinutes` payloads. Welcome requires `userName`, `appName`, `loginUrl`, `year`. Notification accepts the existing `title` plus `content`, or lockout `message`. The typed variable map is in `email-template-renderer.ts`; arbitrary DB template data is still validated at runtime. Contact/OAuth enum values have no packaged fallbacks or active producers added here: provide trusted DB content before using them, otherwise missing templates fail closed.
 
 Handlebars escapes variable values and rejects missing fields used directly in the template. Built-in `if`/`unless`/`each`/`with` are available; an absent optional field can be guarded with `#if`. Triple braces, partials/decorators, subexpressions, `log`, `lookup`, external helpers, prototype access, functions and getter-bearing context objects/arrays are rejected. The renderer does not log source or variables. Existing HTML templates retain their markup.
 
-For MJML, store Handlebars source beginning with `<mjml>` in DB content (or a trusted `.hbs` fallback); the renderer first expands Handlebars, then runs the real MJML HTML/CSS/SVG pipeline. `mj-include` is rejected and includes/config options are disabled. MJML 5.4.1 also loads CWD configuration during module import, so the renderer checks for `.mjmlconfig`/`.mjmlconfig.js` before its lazy import and fails closed if either exists or cannot be checked. Custom components/config files are unsupported. Server filesystem writers remain trusted: this guard is not isolation from someone who can replace application files concurrently.
+Use ready-to-send HTML with optional Handlebars expressions. MJML compilation has been removed. Literal `mjml` and `mj-*` tags, including those inside comments, produce `unsupported_template_format` before SMTP. Escape markup examples as text. Unsupported overrides never silently fall back to a file. **Existing deployments must run the [read-only template check and cutover](docs/data-recovery.md#switching-from-mjml-to-html) before starting new workers.** [Mail decision](docs/adr/0013-html-mail-templates.md)
 
 Template source is trusted admin/server content, not an arbitrary hostile-template sandbox. Context/source/output size and depth limits reduce accidental misuse; the post-render output cap does not enforce a hard CPU/heap execution budget for nested template loops. Supporting user-authored hostile templates would require separately designed resource isolation. Renderer unit tests need no SMTP. E2E tests verify real received Mailpit MIME/attachments and auth/notification delivery flows; controlled loopback SMTP tests cover actual rejection, unknown outcomes, cancellation and connection cleanup. Runtime tokens/MIME from auth tests stay in memory and are never snapshotted.
 
@@ -412,6 +412,8 @@ pnpm test:integration      # owned disposable PostgreSQL + Redis and real migrat
 pnpm build:all             # both compiled apps and packaged runtime assets
 pnpm test:e2e              # builds both apps, then tests the real HTTP pipeline with disposable services
 pnpm test:docker           # build both images and run their compiled artifacts in disposable containers
+pnpm audit:security        # check full and production advisories against reviewed paths
+pnpm test:docker:security  # same smoke plus Trivy for both tested IDs, see ADR 0016 for prerequisites
 pnpm test:all              # unit, integration, then the build + E2E sequence
 pnpm test:coverage         # reporting + component regression gate
 pnpm test:coverage:strict  # separate 85% lines/branches objective; currently unmet
@@ -491,6 +493,8 @@ Oxlint checks TypeScript files below `apps`, `libs` and `test`, including new un
 
 `.github/workflows/quality.yml` checks pull requests and pushes to `main`: the pinned Node/pnpm baseline on Ubuntu and Windows, full frozen installation including approved native scripts, typechecks, lint/format checks, both builds, unit/safety tests and component coverage regression. Separate Ubuntu jobs run integration, E2E and Docker smoke on disposable infrastructure. The workflow has read-only repository permissions, bounded jobs, no production secrets, and preserves coverage diagnostics after failure.
 
+The Docker job requires a physical production inventory, a CycloneDX SBOM and a vulnerability scan of each tested image. The separate [security workflow](.github/workflows/security.yml) checks dependencies on PRs and pushes to `main`. Scheduled and manual runs repeat dependency checks and rebuild and scan the two images. See [local verification and risk review](docs/adr/0016-supply-chain-checks.md).
+
 `.github/workflows/coverage-objective.yml` is a manually triggered strict coverage check. Its expected failure while coverage is below 85% is visible; required baseline gates do not use `continue-on-error` to hide failures. Local checks and workflow inspection do not prove a successful GitHub-hosted run; that requires a real run after publishing the changes.
 
 See [AGENTS.md](AGENTS.md) for commands, ownership constraints, architecture boundaries and generated-artifact rules. M0 establishes a safe engineering baseline; security/session/delivery findings and wider documentation cleanup remain subsequent modernization work.
@@ -509,7 +513,7 @@ See [AGENTS.md](AGENTS.md) for commands, ownership constraints, architecture bou
 | `auth-service` | built from `docker/auth-service.Dockerfile` | gRPC-only credential/token service, capped at `cpus: 4.0` |
 | `backend`      | built from `docker/backend.Dockerfile` | the API itself, dials `auth-service` via gRPC (`AUTH_SERVICE_GRPC_URL`) |
 
-Both images are two-stage builds with digest-pinned `node:22.23.5-alpine` build/runtime stages. Shared TypeScript libraries/schema are compiled into each application's dist tree; Nest copies `auth.proto` beside the compiled contracts. Runtime resolution uses `__dirname` and does not require source `libs/` or the source checkout. Backend JSON translations, all four Handlebars fallbacks and CJS/ESM logging transports are packaged and checked by `pnpm build:all`. Both images currently copy the full installed `node_modules`, so dependency security review must include every installed production path. The backend container runs `node apps/backend/scripts/migrate.cjs && node dist/apps/backend/apps/backend/src/main.js`: SQL migrations run automatically before HTTP startup. `auth-service` has no separate migration runner and uses the shared database. Backends share one migration lock per database. Existing installations require the coordinated maintenance procedure.
+Both images use the pinned Node 22.24.0 Alpine build stage and a separate frozen production install from the same lockfile. The [runtime stage](docs/adr/0015-production-images.md) runs as `node` on Alpine 3.25 with the matching Node binary, production dependencies and the service's compiled tree. Nest copies `auth.proto` beside the compiled contracts. The backend includes translations, four HTML/HBS files, CJS/ESM logging transports, migration scripts and Drizzle history. It runs `node apps/backend/scripts/migrate.cjs && node dist/apps/backend/apps/backend/src/main.js` before accepting HTTP traffic. Backend replicas share a migration lock per database. Auth-service uses the shared database without running migrations.
 
 Steps for a real deployment:
 
@@ -538,7 +542,7 @@ Dependencies removed during modernization include:
 - **`@nestjs-modules/mailer`** — replaced by a direct, patched Nodemailer 10.6.2 infrastructure adapter and the independent renderer. Its unused preview/parser/template-engine closure is no longer required. Nodemailer 10 supplies its own types; no `@types/nodemailer` package is needed.
 - **`@types/pug`** — no Pug consumer remains after removing the mailer wrapper.
 
-MJML remains at the reviewed 5.4.1 runtime release, now a direct dependency with `@types/mjml` 5.4.2 for its asynchronous API. The eight M1 security/compatibility overrides remain because the retained MJML/tooling parent paths still require them; a healthy Nodemailer 10 copy does not patch an affected 9.x copy. Final dependency acceptance requires fresh full/production audits and inspection of both actual runtime images, not just package declarations.
+- **`mjml` and `@types/mjml`** — replaced by trusted HTML/HBS. See [dependency decisions](docs/adr/0014-dependency-resolution.md) for the removed overrides and retained optional peers.
 
 Two upgrades required source changes beyond the version bump:
 

@@ -17,6 +17,40 @@ New migration files use the Drizzle journal and statement breakpoints. Write tra
 
 A restored broker must stay isolated from outgoing mail. SQL scrubbing and live queue cleanup leave WAL, replicas, old snapshots, backups and any already delivered messages subject to their own access and expiry policies. Restoring a pre-upgrade backup can resurrect old credentials, jobs and plaintext. After outgoing traffic has resumed, record later database commits and possible SMTP acceptances before deciding whether to restore. Use an approved forward repair or coordinated restore and explicit reauthentication policy.
 
+## Switching from MJML to HTML
+
+This procedure applies after the coordinated M3 upgrade. There is no new SQL migration, role grant, seed rewrite, queue purge or session invalidation. On a fresh installation bootstrap first. Check all seven template types. The four file fallbacks cover welcome, reset, notification and the dormant magic-link path. Contact and OAuth templates can lack a fallback while unused. Provide tested overrides before enabling them.
+
+Run the candidate from its own build or runtime image with the same `CONFIG_FILE` and separate secret-store supplied `M3_OPERATOR_DSN` described in [Operator commands](#operator-commands). Use a named non-superuser operator on the configured database. The check needs schema access and SELECT on the following columns in `public`.
+
+| Table | Columns |
+| --- | --- |
+| mail_template | name, isActive, deletedAt, content |
+| mail | id, templateKey, purpose, origin, state, expiresAt, cycle |
+| delivery_outbox | mailId, cycle, state |
+
+```sh
+node dist/apps/backend/apps/backend/src/modules/mail/infrastructure/operator-cli.js --check-templates
+```
+
+The command takes a read-only repeatable-read snapshot. It uses no request file, payloads, worker, SMTP or Redis. It reports fixed template statuses and aggregate counts. Exit 0 means the snapshot passed, 2 means a business blocker, and 1 means a technical failure, including insufficient visibility. Any failure stops cutover. A snapshot is valid only until a writer changes the data.
+
+1. Rehearse on a protected copy. Prepare reviewed HTML/HBS for incompatible overrides. Preserve the expressions, URL meaning, locale, escaping, layout and both notification shapes. Exercise old and new binaries against synthetic Mailpit messages. Never save rendered sample values as the new template. Keep backups, bodies, tokens and operator credentials out of Git and CI.
+2. Freeze catalog writes and new producers in both services. Resolve arbitrary pending direct contexts on the old version before switching. Drain in-flight deliveries, stop acquisition and publishing, reconcile leases and stop all writers. Disabling workers alone can leave recovery active. Re-run the check.
+3. Investigate every blocker below. For an authorized content repair lock the exact rows in one short transaction and compare ID, previous content, timestamp and state against the reviewed copy. Change only `content` and `updatedAt`. Roll back the entire operation on a mismatch or unexpected row count. Preserve names, subjects, system keys, creation times, activation flags and tombstones. Never clear a bad override to force fallback or rewrite mail, outbox, payloads or Redis.
+4. With writers still stopped, require exit 0 from the candidate. Confirm all expected producers have usable templates and keys. Deploy both services together, verify synthetic delivery, then restore workers and ingress. Monitor permanent failures and queue counts. A pending message resolves its template again. A template edit cannot recall a previously prepared message.
+
+| Observation | Operator action |
+| --- | --- |
+| Active incompatible source, missing required source, NULL activation or invalid sample | Repair the reviewed content or resolve ambiguous state explicitly. Any required template must remain usable. |
+| Inactive legacy or deleted record | Preserve the state. Repair before enabling. Investigate any dependent live work. |
+| Preparing, dispatching, leased, parked or unavailable | Stop and reconcile with the delivery policy. Check the outbox for the same mail and cycle. Do not mark the job complete manually. |
+| Live non-magic direct message | Finish it on the old release or postpone. Its arbitrary encrypted context cannot be certified from the current template, even if a fallback now exists. |
+| Compatible queued or retrying message | Keep identity, generation, cycle and expiry. Verify changed templates against the producer contract before resuming. |
+| Expired or terminal message | Keep the original deadline and terminal cleanup. No automatic resend, including partial, unknown and legacy outcomes. |
+
+Before commit a content repair can be rolled back. Afterwards use the verified compatible HTML if the old code must return. Running an older vulnerable release requires a separate decision and closed traffic. Do not restore queues, session history or cleared payloads just to retry. A permanent format failure requires a new eligible business request, including fresh recovery issuance. Follow [key recovery](adr/0006-sensitive-delivery-payloads.md) and [maintenance restore](adr/0009-coordinated-maintenance-upgrade.md) for disaster recovery.
+
 ## Delivery keys and outcomes
 
 `DELIVERY_PAYLOAD_KEYS` supplies a JSON object mapping public key IDs to base64-encoded random 32-byte keys. `DELIVERY_ACTIVE_KEY_ID` selects the write key. Distribute the same complete ring to both apps before switching the write ID. Use distinct key material per deployment and never reassign an ID. Retain the old key while live payloads use it and while exact replay of retained direct/operator requests is required. Retire expired keys under the deployment secret-store policy. A missing historical key pauses SMTP job acquisition on the affected replica. Publication of references, outbox reconciliation and expiry cleanup can continue. Restore the complete ring and roll the replica to resume processing. An invalid authentication tag cannot authorize a send.

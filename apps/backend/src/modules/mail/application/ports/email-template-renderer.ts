@@ -26,7 +26,7 @@ export type EmailTemplateFailureCode =
   | 'invalid_variables'
   | 'unsafe_template'
   | 'render_failed'
-  | 'unsafe_mjml_configuration';
+  | 'unsupported_template_format';
 
 export class EmailTemplateError extends Error {
   constructor(public readonly code: EmailTemplateFailureCode) {

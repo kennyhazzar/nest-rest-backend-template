@@ -27,6 +27,7 @@ import {
 } from '@libs/database/delivery.schema';
 import { PayloadVault } from '@libs/delivery/payload-vault';
 import { digestAuthToken } from '@libs/auth/auth-token';
+import type { EmailTemplateRequest } from '@/modules/mail/application/ports/email-template-renderer';
 import { MailService } from '@/modules/mail/infrastructure/services/mail.service';
 import { SmtpEmailProvider } from '@/modules/mail/infrastructure/smtp-email.provider';
 import { SmtpFixture } from '../fixtures/smtp-fixture';
@@ -206,6 +207,40 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
     const rows = await db.select().from(mail).where(eq(mail.recipientUserId, existing.id));
     expect(rows.map((row) => row.purpose).sort()).toEqual(['recovery_admin', 'recovery_user']);
     expect((await db.select().from(mailPayload)).length).toBe(1);
+    const reset = rows.find((row) => row.purpose === 'recovery_admin');
+    if (!reset) throw new Error('test.admin_recovery_missing');
+    const w = worker();
+    w.send.mockResolvedValue({ outcome: 'accepted', accepted: [existing.email], rejected: [] });
+    await w.service.tick();
+    await w.service.process(reference(await eventFor(reset.id)));
+    const request = w.render.mock.calls[0]?.[0] as EmailTemplateRequest<'reset-password'> | undefined;
+    w.render.mockClear();
+    expect(request?.identifier === 'reset-password' && request.variables.expiryMinutes === 1440).toBe(true);
+    expect((await rowFor(reset.id)).state === 'smtp_accepted').toBe(true);
+  });
+  it('prepares the current lock alert with message and deadline despite email opt-out', async () => {
+    const a = await account([]);
+    const lockedUntil = new Date(Date.now() + 600000);
+    const auth = new AuthStateRepositoryDrizzle(drizzle(postgres, { schema: authSchema }), vault);
+    await auth.withUserTransaction(a.id, async (tx) => {
+      await tx.updateUser({ lockedUntil });
+      await tx.recordMailIntent({
+        purpose: 'lock_alert',
+        userId: a.id,
+        to: a.email,
+        expectedEpoch: a.tokenVersion,
+        lockedUntil,
+      });
+    });
+    const [alert] = await db.select().from(mail).where(eq(mail.purpose, 'lock_alert'));
+    const w = worker();
+    w.send.mockResolvedValue({ outcome: 'accepted', accepted: [a.email], rejected: [] });
+    await w.service.tick();
+    await w.service.process(reference(await eventFor(alert.id)));
+    const request = w.render.mock.calls[0]?.[0] as EmailTemplateRequest<'notification'> | undefined;
+    expect(request?.identifier === 'notification' && !!request.variables.message?.trim()).toBe(true);
+    expect(request?.variables.lockedUntil === lockedUntil.toISOString()).toBe(true);
+    expect((await rowFor(alert.id)).state === 'smtp_accepted').toBe(true);
   });
   it('T07 persists one direct operation across concurrent writers and returns the original suppressed decision after opt-in', async () => {
     const a = await account([]);
@@ -316,6 +351,31 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
     await service.process(reference(next));
     expect((await rowFor(id)).state).toBe('outcome_unknown');
     expect((await eventFor(id)).state).toBe('consumed');
+  });
+  it('only the current preparing owner can close an unsupported template and erase the payload', async () => {
+    const id = await submit();
+    const store = new MailDeliveryStore(plain);
+    const { ref } = await lease(id, store);
+    const claim = await store.claim(ref, admitted);
+    if (!claim) throw new Error('test.claim');
+    const decision = { state: 'failed_permanent', reason: 'unsupported_template_format' } as const;
+    await store.finish({ ...claim, owner: randomUUID() }, 'preparing', decision);
+    expect((await rowFor(id)).state).toBe('preparing');
+    expect(await envelopeCount(id)).toBe(1);
+    await store.finish(claim, 'preparing', decision);
+    expect(await store.claim(ref, admitted)).toBeNull();
+    expect((await rowFor(id)).state).toBe(decision.state);
+    expect(await envelopeCount(id)).toBe(0);
+    expect((await eventFor(id)).state).toBe('consumed');
+    const attempts = await db
+      .select({
+        outcome: mailAttempt.outcome,
+        reason: mailAttempt.reasonCode,
+        dispatch: mailAttempt.dispatchStartedAt,
+      })
+      .from(mailAttempt)
+      .where(eq(mailAttempt.mailId, id));
+    expect(attempts).toEqual([{ outcome: decision.state, reason: decision.reason, dispatch: null }]);
   });
   it('T10 fences expired preparing and dispatching workers through independent stores', async () => {
     const id = await submit(),

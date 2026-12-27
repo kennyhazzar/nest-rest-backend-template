@@ -6,6 +6,7 @@ import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
 import { mailTemplate } from '@/common/drizzle/schema';
 import * as schema from '@/common/drizzle/schema';
 import { IdType } from '@/interfaces/id.type';
+import { assertHtmlTemplate } from '../../application/template-format';
 import { MailTemplateType } from '../../domain';
 import { Template } from '../../domain/entities/template.entity';
 import { TemplateRepository } from '../../domain/repositories/template.repository';
@@ -35,6 +36,7 @@ export class TemplateRepositoryDrizzle extends TemplateRepository {
     content?: string;
     isActive?: boolean;
   }): Promise<Template> {
+    if (value.content) assertHtmlTemplate(value.content);
     const [row] = await this.db
       .insert(mailTemplate)
       .values({
@@ -79,13 +81,18 @@ export class TemplateRepositoryDrizzle extends TemplateRepository {
   }
 
   async update(id: IdType, value: { subject?: string; content?: string; isActive?: boolean }): Promise<Template> {
-    const [row] = await this.db
-      .update(mailTemplate)
-      .set({ ...value, updatedAt: new Date() })
-      .where(and(eq(mailTemplate.id, id), isNull(mailTemplate.deletedAt)))
-      .returning();
-    if (!row) throw new Error('mail.templateNotFound');
-    return this.toDomain(row);
+    if (value.content) assertHtmlTemplate(value.content);
+    return this.db.transaction(async (tx) => {
+      const [row] = await tx
+        .update(mailTemplate)
+        .set({ ...value, updatedAt: new Date() })
+        .where(and(eq(mailTemplate.id, id), isNull(mailTemplate.deletedAt)))
+        .returning();
+      if (!row) throw new Error('mail.templateNotFound');
+      // Check the locked, resulting row. An activation may omit the content entirely.
+      if (value.isActive && row.content) assertHtmlTemplate(row.content);
+      return this.toDomain(row);
+    });
   }
 
   async delete(id: IdType): Promise<void> {

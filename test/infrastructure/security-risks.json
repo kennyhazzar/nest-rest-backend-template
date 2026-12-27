@@ -1,0 +1,112 @@
+[
+  {
+    "reason": "M4 carry-over for M5/M6 compatibility review. Drizzle Kit and SWC tooling retain esbuild and file-type. Glob and minimatch also remain through pino-elasticsearch. Recheck parent upgrades before changing majors.",
+    "reviewBy": "2027-01-31",
+    "findings": [
+      {
+        "id": "GHSA-67mh-4wv8-2f99",
+        "package": "esbuild",
+        "version": "0.18.20",
+        "severity": "moderate",
+        "full": "665a07e9331196ed6ca346244954e062bcf9baffbce46052eca16556af5ed0cf"
+      },
+      {
+        "id": "GHSA-5v7r-6r5c-r473",
+        "package": "file-type",
+        "version": "20.5.0",
+        "severity": "moderate",
+        "full": "307ce0c991f4f6881cdaab6a15839b38f10244e741ff4485f9e8306cf03d26bd"
+      },
+      {
+        "id": "GHSA-j47w-4g3g-c36v",
+        "package": "file-type",
+        "version": "20.5.0",
+        "severity": "moderate",
+        "full": "307ce0c991f4f6881cdaab6a15839b38f10244e741ff4485f9e8306cf03d26bd"
+      },
+      {
+        "id": "GHSA-g3hv-75wg-m249",
+        "package": "minimatch",
+        "version": "9.0.9",
+        "severity": "moderate",
+        "full": "372188596f226fc0c187d97f90a3d3db0cd5d3b9e898d62fada3258ec4ba9bd5",
+        "prod": "fccd4ac2bf2b1225bc775c7ddaa941f0aeb656159cf3016659a8e0b7411ad749"
+      },
+      {
+        "id": "GHSA-g3hv-75wg-m249",
+        "package": "minimatch",
+        "version": "10.2.5",
+        "severity": "moderate",
+        "full": "f45262dcde7d68ce0977e26cd7fc9a044a58168944ac55506e0209f6eaa87c6d",
+        "prod": "7cf5ebaf9ba1dcbd031851ecee8e8eb321cfb4d637dae73c64721aa091089558"
+      },
+      {
+        "id": "GHSA-g3hv-75wg-m249",
+        "package": "minimatch",
+        "version": "10.2.6",
+        "severity": "moderate",
+        "full": "3418178c2fb0ab366772aad6e08f8cdc87b287e26cb0dc846d27f01021bd6e69"
+      },
+      {
+        "id": "GHSA-3g3m-2fjr-6pw4",
+        "package": "glob",
+        "version": "10.5.0",
+        "severity": "moderate",
+        "full": "267c8d1c80b3fae0974816bad2a099b06e18fe76b8c4eab927ae75c2c517c000",
+        "prod": "e3c42a676f2e7ee39d53f2d70b9a0e25844ed13331dca108f76f4c9c99b412c4"
+      },
+      {
+        "id": "GHSA-qxr8-q827-836c",
+        "package": "glob",
+        "version": "13.0.7",
+        "severity": "moderate",
+        "full": "29a7bd327c104f40c554b619b62215988e5c0b53c51ec397ebcafd15e1d5b084"
+      },
+      {
+        "id": "GHSA-c859-jr93-m5j4",
+        "package": "minimatch",
+        "version": "9.0.9",
+        "severity": "moderate",
+        "full": "372188596f226fc0c187d97f90a3d3db0cd5d3b9e898d62fada3258ec4ba9bd5",
+        "prod": "fccd4ac2bf2b1225bc775c7ddaa941f0aeb656159cf3016659a8e0b7411ad749"
+      },
+      {
+        "id": "GHSA-c859-jr93-m5j4",
+        "package": "minimatch",
+        "version": "10.2.5",
+        "severity": "moderate",
+        "full": "f45262dcde7d68ce0977e26cd7fc9a044a58168944ac55506e0209f6eaa87c6d",
+        "prod": "7cf5ebaf9ba1dcbd031851ecee8e8eb321cfb4d637dae73c64721aa091089558"
+      },
+      {
+        "id": "GHSA-c859-jr93-m5j4",
+        "package": "minimatch",
+        "version": "10.2.6",
+        "severity": "moderate",
+        "full": "3418178c2fb0ab366772aad6e08f8cdc87b287e26cb0dc846d27f01021bd6e69"
+      }
+    ]
+  },
+  {
+    "reason": "The owner temporarily accepts these M5.0 paths. BullMQ 5.79.2 pins both versions and the apps schedule no recurring BullMQ jobs. Recheck BullMQ support for cron-parser >=5.10.1 and all semver 7 parents for >=7.8.6.",
+    "reviewBy": "2027-01-31",
+    "findings": [
+      {
+        "id": "GHSA-rfgr-cjwv-66j6",
+        "package": "semver",
+        "version": "7.8.5",
+        "severity": "moderate",
+        "full": "c63c29bdf7eb7dc67300a2dc73fa0f45e849b26c294d0b0969ca9da537907098",
+        "prod": "4aaf38995aa109386d8a008e11163d00a6c3db111c2f3fa3fee21c86c845a036"
+      },
+      {
+        "id": "GHSA-r9w7-75q6-r884",
+        "package": "cron-parser",
+        "version": "4.9.0",
+        "severity": "moderate",
+        "full": "319a174f4491037dfacd0957145bf4ac599b53266327c7ae47f02843bb371fcc",
+        "prod": "319a174f4491037dfacd0957145bf4ac599b53266327c7ae47f02843bb371fcc"
+      }
+    ]
+  }
+]

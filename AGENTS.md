@@ -27,7 +27,7 @@
 - Apply new Drizzle SQL through the transactional migration runner and update the journal and snapshots together. Keep the two historical compatibility programs immutable. Run migration and upgrade tests on owned disposable databases. Preserve custom grants, disabled permissions and tombstones during bootstrap.
 - `pnpm build:all` must preserve both application outputs and pass `scripts/verify-build.cjs`, including JSON/HBS/proto and CJS/ESM runtime assets.
 - Keep mail application/domain contracts independent of SMTP SDK types. Commit each required delivery intent in its business transaction. The mail-v2 queue carries only version, event ID and generation. Preserve fenced claims, payload expiry and distinct accepted, partial and unknown SMTP outcomes.
-- Mail templates are trusted admin/server content. Preserve escaping and JSON-only variables, disable executable helpers/partials/prototype access and MJML includes/config loading. Keep the pre-import MJML configuration guard; size caps do not provide a hostile-template CPU/heap sandbox. Use owned Mailpit/loopback fixtures only, and keep auth runtime tokens/MIME out of snapshots and evidence.
+- Mail templates are trusted HTML with optional Handlebars expressions. Keep escaping, JSON-only variables, the restricted AST and disabled prototype access. Reject MJML tags on writes, activation and both sides of rendering. Do not reintroduce a compiler or config loader. Size caps provide no hostile-template CPU/heap isolation. Exercise `--check-templates` against owned PostgreSQL and use only owned Mailpit/loopback fixtures. Keep auth tokens and MIME out of snapshots and evidence.
 
 ## Quality and scope
 
@@ -40,4 +40,5 @@
 - The separate `pnpm test:coverage:strict` objective remains 85% lines and branches. Passing the regression gate does not mean this objective is achieved.
 - Preserve existing user changes. Do not combine dependency major upgrades, feature behavior changes or repository-wide formatting with a baseline fix.
 - Change dependency manifests and the lockfile together only within the approved task scope, using the pinned pnpm version; never hand-edit the lockfile or silently regenerate it during checks.
+- For dependency or packaging changes run `pnpm audit:security` and `pnpm test:docker:security` per [ADR 0016](docs/adr/0016-supply-chain-checks.md). Keep both tested image IDs, production-only dependencies and the scanner isolated from fixture credentials. Never upload raw scans, archives or SBOMs as CI diagnostics. New findings require explicit review before editing the risk ledger.
 - Report changed behavior, relevant checks, remaining failures and runtime limitations. A local workflow review does not establish that GitHub Actions passed remotely.

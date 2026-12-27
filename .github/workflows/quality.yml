@@ -103,7 +103,14 @@ jobs:
         if: matrix.tier != 'integration'
         run: pnpm build:all
       - name: Run the isolated test tier
+        if: matrix.tier != 'docker'
         run: pnpm test:${{ matrix.tier }}
+      - name: Fetch the pinned scanner
+        if: matrix.tier == 'docker'
+        run: docker pull "$(node -p "require('./test/infrastructure/image-security.cjs').TRIVY_IMAGE")"
+      - name: Docker smoke and security checks on both tested images
+        if: matrix.tier == 'docker'
+        run: pnpm test:docker:security
       - name: Runtime-secret artifact regression
         if: matrix.tier == 'docker'
         run: pnpm test:diagnostics:runtime

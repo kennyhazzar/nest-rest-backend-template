@@ -1,17 +1,24 @@
-import { randomUUID } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import type { Pool } from 'pg';
 import { ConfigService } from '@nestjs/config';
 import { CommandBus } from '@nestjs/cqrs';
+import { eq } from 'drizzle-orm';
+import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
+import { deliveryOutbox, mailAttempt, mailPayload, mailTemplate } from '@libs/database/delivery.schema';
+import { MailService } from '@/modules/mail/infrastructure/services/mail.service';
+import { MailRepositoryDrizzle } from '@/modules/mail/infrastructure/repositories/mail.repository.drizzle';
 import { getTestApp, TestApp } from '../setup/app';
 import { EmailProvider } from '../../apps/backend/src/modules/mail/application/ports/email-provider';
 import { EmailTemplateRenderer } from '../../apps/backend/src/modules/mail/application/ports/email-template-renderer';
 import { SendMailCommand } from '../../apps/backend/src/modules/mail/application/commands/send-mail.command';
-import {
-  MailRepository,
-  MailStatus,
-  MailTemplateType,
-  TemplateRepository,
-} from '../../apps/backend/src/modules/mail/domain';
-import { waitFor } from '../infrastructure/readiness.cjs';
+import { MailStatus, MailTemplateType, TemplateRepository } from '../../apps/backend/src/modules/mail/domain';
+import { waitFor, withPostgres } from '../infrastructure/readiness.cjs';
+import { parseTestDsn } from '../infrastructure/ownership.cjs';
 
 interface MailpitMessage {
   ID: string;
@@ -31,6 +38,17 @@ describe('Independent mail subsystem with owned Mailpit (E2E)', () => {
   let provider: EmailProvider;
   let renderer: EmailTemplateRenderer;
   let base: string;
+
+  const waitForMail = (id: string, state: MailStatus, reason?: string) =>
+    waitFor(
+      (signal) =>
+        withPostgres(parseTestDsn(), signal, async (client) => {
+          const row = await new MailRepositoryDrizzle(drizzle(client)).findById(id);
+          if (row?.status !== state || (reason && row.errorMessage !== reason)) throw new Error('Pending mail outcome');
+        }),
+      'persisted mail outcome',
+      15000,
+    );
 
   const json = async <T>(path: string, signal: AbortSignal): Promise<T> => {
     const response = await fetch(`${base}${path}`, { signal });
@@ -115,30 +133,163 @@ describe('Independent mail subsystem with owned Mailpit (E2E)', () => {
     expect(mail.HTML.includes('&lt;em&gt;User&lt;/em&gt;')).toBe(true);
   });
 
-  it('renders stored Handlebars/MJML through the independent renderer and real SMTP', async () => {
+  it('renders a stored HTML override both directly and through the outbox and worker', async () => {
     const templates = testApp.app.get(TemplateRepository);
-    const original = await templates.findByName(MailTemplateType.CONTACT_FORM);
+    const db = testApp.app.get<NodePgDatabase>(DRIZZLE_CONNECTION);
+    const [original] = await db.select().from(mailTemplate).where(eq(mailTemplate.name, MailTemplateType.CONTACT_FORM));
     if (!original) throw new Error('Seeded disposable template is required');
+    const fallback = `mail-fallback-${randomUUID()}`;
     try {
       await templates.update(original.id, {
-        content:
-          '<mjml><mj-body><mj-section><mj-column><mj-text>{{value}}</mj-text></mj-column></mj-section></mj-body></mjml>',
+        subject: fallback,
+        content: '<html><body><a href="{{url}}">{{value}}</a></body></html>',
       });
+      const context = { value: '<b>HTML fixture</b>', url: 'https://example.test/contact' };
       const rendered = await renderer.render({
         identifier: 'contact-form',
-        variables: { value: '<b>MJML fixture</b>' },
+        variables: context,
       });
-      const subject = `mail-mjml-${randomUUID()}`;
-      const submitted = await provider.send({ to: [{ address: 'mjml@example.test' }], subject, html: rendered.html });
+      const subject = `mail-html-${randomUUID()}`;
+      const submitted = await provider.send({ to: [{ address: 'html@example.test' }], subject, html: rendered.html });
       if (submitted.outcome !== 'accepted') {
         // Closed provider codes diagnose the fixture without printing MIME, recipients or SDK errors.
         throw new Error(`MAIL_E2E_SUBMISSION_${submitted.outcome}_${submitted.code}`.toUpperCase());
       }
-      const mail = await received(subject);
-      expect(mail.HTML.includes('<html')).toBe(true);
-      expect(mail.HTML.includes('&lt;b&gt;MJML fixture&lt;/b&gt;')).toBe(true);
+      const direct = await received(subject);
+      expect(direct.HTML.includes('&lt;b&gt;HTML fixture&lt;/b&gt;')).toBe(true);
+      const id = await testApp.app.get(CommandBus).execute(
+        new SendMailCommand({
+          to: 'html@example.test',
+          subject: '',
+          template: MailTemplateType.CONTACT_FORM,
+          context,
+        }),
+      );
+      const queued = await received(fallback);
+      expect(queued.HTML === direct.HTML && queued.HTML.includes('href="https://example.test/contact"')).toBe(true);
+      await waitForMail(id, MailStatus.SMTP_ACCEPTED);
+      expect(await messageCount(fallback)).toBe(1);
+      const events = await db
+        .select({ state: deliveryOutbox.state })
+        .from(deliveryOutbox)
+        .where(eq(deliveryOutbox.mailId, id));
+      expect(events).toEqual([{ state: 'consumed' }]);
     } finally {
-      await templates.update(original.id, { content: original.content ?? '' });
+      await db
+        .update(mailTemplate)
+        .set({ subject: original.subject, content: original.content, updatedAt: original.updatedAt })
+        .where(eq(mailTemplate.id, original.id));
+    }
+  });
+
+  async function messageCount(subject: string): Promise<number> {
+    const list = await json<{ messages: Array<{ Subject: string }> }>('/api/v1/messages', AbortSignal.timeout(3000));
+    return list.messages.filter((item) => item.Subject === subject).length;
+  }
+
+  it('runs the compiled operator preflight from an isolated directory and exposes only the closed report', async () => {
+    const db = testApp.app.get<NodePgDatabase & { $client: Pool }>(DRIZZLE_CONNECTION);
+    const [original] = await db.select().from(mailTemplate).where(eq(mailTemplate.name, MailTemplateType.CONTACT_FORM));
+    const { host, port, database } = parseTestDsn();
+    const actor = 'template_op_' + randomBytes(8).toString('hex');
+    const password = randomBytes(32).toString('hex');
+    const dsn = `postgresql://${actor}:${password}@${host}:${port}/${database}`;
+    const entry = resolve('dist/apps/backend/apps/backend/src/modules/mail/infrastructure/operator-cli.js');
+    const cwd = mkdtempSync(join(tmpdir(), 'mail-preflight-'));
+    const marker = join(cwd, 'loaded');
+    const sentinel = randomUUID();
+    const run = (status: number) => {
+      const child = spawnSync(process.execPath, [entry, '--check-templates'], {
+        cwd,
+        timeout: 20000,
+        windowsHide: true,
+        encoding: 'utf8',
+        env: {
+          NODE_ENV: 'test',
+          CONFIG_FILE: process.env.CONFIG_FILE,
+          M3_OPERATOR_DSN: dsn,
+          SystemRoot: process.env.SystemRoot,
+        },
+      });
+      expect(child.status).toBe(status);
+      expect(existsSync(marker)).toBe(false);
+      expect(
+        [sentinel, actor, password, original.subject].some((value) => (child.stdout + child.stderr).includes(value)),
+      ).toBe(false);
+      if (status === 1) {
+        expect(child.stdout.length).toBe(0);
+        expect(child.stderr.trim() === 'delivery.operator_failed').toBe(true);
+      } else {
+        expect(child.stderr.length).toBe(0);
+        expect(child.stdout.includes('"ok":' + String(status === 0))).toBe(true);
+        if (status === 2) expect(child.stdout.includes('unsupported_template_format')).toBe(true);
+      }
+    };
+    try {
+      writeFileSync(join(cwd, 'component.cjs'), "require('node:fs').writeFileSync('loaded','yes')");
+      writeFileSync(join(cwd, '.mjmlconfig'), JSON.stringify({ packages: ['./component.cjs'] }));
+      writeFileSync(join(cwd, '.mjmlconfig.js'), "require('./component.cjs')");
+      await db.$client.query('CREATE ROLE m3_delivery_operator NOLOGIN');
+      await db.$client.query('CREATE ROLE ' + actor + " LOGIN PASSWORD '" + password + "'");
+      await db.$client.query('GRANT m3_delivery_operator TO ' + actor);
+      run(1);
+      await db.$client.query('GRANT SELECT(name,"isActive","deletedAt",content) ON mail_template TO ' + actor);
+      await db.$client.query(
+        'GRANT SELECT(id,"templateKey",purpose,origin,state,"expiresAt",cycle) ON mail TO ' + actor,
+      );
+      await db.$client.query('GRANT SELECT("mailId",cycle,state) ON delivery_outbox TO ' + actor);
+      run(0);
+      await db
+        .update(mailTemplate)
+        .set({ content: '<mjml>' + sentinel + '</mjml>' })
+        .where(eq(mailTemplate.id, original.id));
+      run(2);
+    } finally {
+      rmSync(cwd, { recursive: true });
+      await db.update(mailTemplate).set({ content: original.content }).where(eq(mailTemplate.id, original.id));
+    }
+  });
+
+  it('terminates legacy markup in preparation without SMTP, a retry cycle or an encrypted payload', async () => {
+    const db = testApp.app.get<NodePgDatabase>(DRIZZLE_CONNECTION);
+    const [original] = await db.select().from(mailTemplate).where(eq(mailTemplate.name, MailTemplateType.CONTACT_FORM));
+    if (!original) throw new Error('Seeded disposable template is required');
+    const subject = `mail-legacy-${randomUUID()}`;
+    try {
+      // Simulate content stored before the write guard existed in the runner-owned database.
+      await db.update(mailTemplate).set({ content: '<mjml><mj-body/></mjml>' }).where(eq(mailTemplate.id, original.id));
+      const id = await testApp.app.get(CommandBus).execute(
+        new SendMailCommand({
+          to: 'legacy@example.test',
+          subject,
+          template: MailTemplateType.CONTACT_FORM,
+          context: {},
+        }),
+      );
+      await waitForMail(id, MailStatus.FAILED_PERMANENT, 'unsupported_template_format');
+      const events = await db
+        .select({ eventId: deliveryOutbox.id, generation: deliveryOutbox.generation })
+        .from(deliveryOutbox)
+        .where(eq(deliveryOutbox.mailId, id));
+      expect(events).toHaveLength(1);
+      await testApp.app.get(MailService).process({ v: 1, ...events[0] });
+      const attempts = await db
+        .select({
+          outcome: mailAttempt.outcome,
+          reason: mailAttempt.reasonCode,
+          dispatch: mailAttempt.dispatchStartedAt,
+        })
+        .from(mailAttempt)
+        .where(eq(mailAttempt.mailId, id));
+      expect(attempts).toEqual([
+        { outcome: 'failed_permanent', reason: 'unsupported_template_format', dispatch: null },
+      ]);
+      expect(
+        await db.select({ id: mailPayload.mailId }).from(mailPayload).where(eq(mailPayload.mailId, id)),
+      ).toHaveLength(0);
+      expect(await messageCount(subject)).toBe(0);
+    } finally {
+      await db.update(mailTemplate).set({ content: original.content }).where(eq(mailTemplate.id, original.id));
     }
   });
 
@@ -157,15 +308,7 @@ describe('Independent mail subsystem with owned Mailpit (E2E)', () => {
       );
       const mail = await received(subject);
       expect(mail.HTML.includes('Legacy notification body')).toBe(true);
-      await waitFor(
-        async () => {
-          const row = await testApp.app.get(MailRepository).findById(id);
-          if (row?.status !== MailStatus.SMTP_ACCEPTED)
-            throw new Error('Transport acceptance has not been persisted yet');
-        },
-        'mail acceptance status',
-        5000,
-      );
+      await waitForMail(id, MailStatus.SMTP_ACCEPTED);
     },
   );
 

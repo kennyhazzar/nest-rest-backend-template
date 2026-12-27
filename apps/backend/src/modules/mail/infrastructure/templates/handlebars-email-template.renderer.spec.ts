@@ -3,9 +3,9 @@ import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { Template } from '../../domain/entities/template.entity';
 import { TemplateRepository } from '../../domain/repositories/template.repository';
-import { HandlebarsEmailTemplateRenderer } from './handlebars-email-template.renderer';
+import { HandlebarsEmailTemplateRenderer, prepareEmailTemplate } from './handlebars-email-template.renderer';
 
-describe('Independent Handlebars/MJML renderer', () => {
+describe('Independent HTML and Handlebars renderer', () => {
   const findByName = jest.fn<Promise<Template | null>, [string]>();
   let renderer: HandlebarsEmailTemplateRenderer;
   const setSource = (source?: string, active = true) => {
@@ -30,8 +30,8 @@ describe('Independent Handlebars/MJML renderer', () => {
     expect(result.subject).toBe('Fallback subject');
   });
 
-  it('uses the real packaged welcome template and producer variable names', async () => {
-    setSource();
+  it.each([undefined, ''])('uses the packaged welcome template for absent or empty content', async (content) => {
+    setSource(content);
     const result = await renderer.render({
       identifier: 'welcome',
       variables: { userName: '<em>User</em>', appName: 'Fixture', loginUrl: 'https://example.test/login', year: 2026 },
@@ -81,6 +81,13 @@ describe('Independent Handlebars/MJML renderer', () => {
     );
   });
 
+  it('checks helper compatibility without demanding a context for custom templates', async () => {
+    await expect(prepareEmailTemplate('contact-form', '{{unknownHelper value}}', true)).rejects.toThrow(
+      'render_failed',
+    );
+    await expect(prepareEmailTemplate('contact-form', '{{value}}', true)).resolves.toBeInstanceOf(Function);
+  });
+
   it('rejects missing variables without echoing the template or context', async () => {
     setSource('<p>{{missing}}</p>');
     await expect(
@@ -125,23 +132,52 @@ describe('Independent Handlebars/MJML renderer', () => {
     ).rejects.toThrow('invalid_variables');
   });
 
-  it('renders actual MJML with Handlebars escaping and CSS/SVG minification', async () => {
-    setSource(
-      '<mjml><mj-body><mj-section><mj-column><mj-text>{{value}}</mj-text><mj-raw><svg width="10" height="10"><rect width="10" height="10"/></svg></mj-raw></mj-column></mj-section></mj-body></mjml>',
-    );
-    const result = await renderer.render({ identifier: 'custom', variables: { value: '<b>Fixture</b>' } });
-    expect(result.html.includes('<html')).toBe(true);
-    expect(result.html.includes('&lt;b&gt;Fixture&lt;/b&gt;')).toBe(true);
-    expect(result.html.includes('<svg')).toBe(true);
+  it.each([
+    '  \n  ',
+    '<html><style>.mj-text { color: red; }</style>MJML &lt;mjml&gt; <svg></svg></html>',
+    '<mjmlExample>text</mjmlExample>',
+  ])('keeps literal HTML and whitespace overrides unchanged', async (source) => {
+    setSource(source);
+    expect(await renderer.render({ identifier: 'custom', variables: {} })).toEqual({
+      html: source,
+      subject: 'Fallback subject',
+    });
   });
 
-  it('rejects MJML includes before any external file can be read', async () => {
-    setSource('<mjml><mj-body><mj-include path="/untrusted/file.mjml" /></mj-body></mjml>');
+  it.each([
+    '\uFEFF  <MjMl lang="en">',
+    '<!doctype html><!-- prefix --><html><mjml/></html>',
+    '<!-- <mj-text> -->',
+    '< / MJML\n>',
+    '<mj-include path="file.mjml"/>',
+    '<mj-column',
+    '<mjml',
+    '</mj-section>',
+    '{{#if omit}}<mjml>{{/if}}',
+    '<{{tag}}>',
+  ])('rejects obsolete markup before or after substitution without fallback', async (source) => {
+    setSource(source);
+    const read = jest.spyOn(fs, 'readFile');
+    await expect(
+      renderer.render<string>({ identifier: 'welcome', variables: { omit: false, tag: 'mjml' } }),
+    ).rejects.toThrow(/^email\.template\.unsupported_template_format$/);
+    expect(read).not.toHaveBeenCalled();
+  });
+
+  it('keeps escaped tag data and rejects output exceeding one MiB of UTF-8', async () => {
+    setSource('{{value}}');
+    const result = await renderer.render({ identifier: 'custom', variables: { value: '<mjml>' } });
+    expect(result.html).toBe('&lt;mjml&gt;');
+    setSource('{{value}}{{value}}.');
+    await expect(
+      renderer.render({ identifier: 'custom', variables: { value: 'Я'.repeat(256 * 1024) } }),
+    ).rejects.toThrow('render_failed');
+    setSource('x'.repeat(256 * 1024 + 1));
     await expect(renderer.render({ identifier: 'custom', variables: {} })).rejects.toThrow('unsafe_template');
   });
 
   it.each(['.mjmlconfig', '.mjmlconfig.js'])(
-    'rejects %s before the server library can load custom component code',
+    'never reads or executes %s in the working directory',
     async (filename) => {
       const directory = await fs.mkdtemp(join(tmpdir(), 'mail-renderer-test-'));
       const marker = join(directory, 'component-executed');
@@ -150,12 +186,23 @@ describe('Independent Handlebars/MJML renderer', () => {
           join(directory, 'component.cjs'),
           `require('node:fs').writeFileSync(${JSON.stringify(marker)},'executed');module.exports={};`,
         );
-        await fs.writeFile(join(directory, filename), JSON.stringify({ packages: ['./component.cjs'] }));
+        await fs.writeFile(
+          join(directory, filename),
+          filename.endsWith('.js')
+            ? "require('./component.cjs');module.exports={};"
+            : JSON.stringify({ packages: ['./component.cjs'] }),
+        );
         jest.spyOn(process, 'cwd').mockReturnValue(directory);
+        const stat = jest.spyOn(fs, 'lstat');
+        const read = jest.spyOn(fs, 'readFile');
+        setSource('<p>HTML</p>');
+        expect((await renderer.render({ identifier: 'custom', variables: {} })).html).toBe('<p>HTML</p>');
         setSource('<mjml><mj-body></mj-body></mjml>');
         await expect(renderer.render({ identifier: 'custom', variables: {} })).rejects.toThrow(
-          'unsafe_mjml_configuration',
+          'unsupported_template_format',
         );
+        expect(stat).not.toHaveBeenCalled();
+        expect(read).not.toHaveBeenCalled();
         const exists = await fs.stat(marker).then(
           () => true,
           () => false,
@@ -168,10 +215,4 @@ describe('Independent Handlebars/MJML renderer', () => {
       }
     },
   );
-
-  it('fails closed when checking an MJML config file is denied', async () => {
-    setSource('<mjml><mj-body></mj-body></mjml>');
-    jest.spyOn(fs, 'lstat').mockRejectedValue(Object.assign(new Error('opaque path'), { code: 'EACCES' }));
-    await expect(renderer.render({ identifier: 'custom', variables: {} })).rejects.toThrow('unsafe_mjml_configuration');
-  });
 });

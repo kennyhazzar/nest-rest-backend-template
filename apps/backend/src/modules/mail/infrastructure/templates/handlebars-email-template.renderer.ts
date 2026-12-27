@@ -1,10 +1,10 @@
 import { Injectable } from '@nestjs/common';
 import * as Handlebars from 'handlebars';
-import { lstat, readFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
+import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 
 import { isEmailTemplateIdentifier } from '../../application/email-message.validation';
+import { assertHtmlTemplate } from '../../application/template-format';
 import {
   EmailTemplateError,
   EmailTemplateRenderer,
@@ -92,27 +92,61 @@ function inspectTemplate(node: unknown): void {
   for (const [key, child] of Object.entries(value)) if (key !== 'loc') inspectTemplate(child);
 }
 
-/** MJML 5.4.1 reads CWD/.mjmlconfig at module import; options alone cannot turn that off. */
-async function assertNoMjmlConfiguration(): Promise<void> {
-  for (const name of ['.mjmlconfig', '.mjmlconfig.js']) {
+/** Shared by live delivery and the read-only, synthetic operator checks. */
+export async function prepareEmailTemplate(identifier: string, content?: string | null, validateCompilation = false) {
+  if (!isEmailTemplateIdentifier(identifier)) throw new EmailTemplateError('invalid_identifier');
+  let source = content;
+  if (!source) {
     try {
-      await lstat(join(process.cwd(), name));
-    } catch (error) {
-      if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') continue;
-      throw new EmailTemplateError('unsafe_mjml_configuration');
+      source = await readFile(join(__dirname, '../../../../options/templates', `${identifier}.hbs`), 'utf8');
+    } catch {
+      throw new EmailTemplateError('template_file_not_found');
     }
-    throw new EmailTemplateError('unsafe_mjml_configuration');
   }
+  if (source.length > 256 * 1024) throw new EmailTemplateError('unsafe_template');
+  assertHtmlTemplate(source);
+  const handlebars = Handlebars.create();
+  handlebars.unregisterHelper('log');
+  handlebars.unregisterHelper('lookup');
+  try {
+    inspectTemplate(handlebars.parse(source));
+    const options = {
+      strict: true,
+      knownHelpersOnly: true,
+      knownHelpers: { log: false, lookup: false },
+    };
+    // compile() defers validation until first use. Some catalog entries have no synthetic context.
+    if (validateCompilation) handlebars.precompile(source, options);
+    const compile = handlebars.compile(source, options);
+    return (variables: unknown): string => {
+      try {
+        const html = compile(templateData(variables), {
+          allowProtoMethodsByDefault: false,
+          allowProtoPropertiesByDefault: false,
+          allowCallsToHelperMissing: false,
+        });
+        if (Buffer.byteLength(html) > 1024 * 1024) throw new EmailTemplateError('render_failed');
+        assertHtmlTemplate(html);
+        return html;
+      } catch (error) {
+        return failRender(error);
+      }
+    };
+  } catch (error) {
+    return failRender(error);
+  }
+}
+
+// Parser and compiler diagnostics can contain source or variable values.
+function failRender(error: unknown): never {
+  if (error instanceof EmailTemplateError) throw error;
+  throw new EmailTemplateError('render_failed');
 }
 
 @Injectable()
 export class HandlebarsEmailTemplateRenderer extends EmailTemplateRenderer {
-  private readonly handlebars = Handlebars.create();
-
   constructor(private readonly templates: TemplateRepository) {
     super();
-    this.handlebars.unregisterHelper('log');
-    this.handlebars.unregisterHelper('lookup');
   }
 
   async render<Identifier extends string>(request: EmailTemplateRequest<Identifier>): Promise<RenderedEmailTemplate> {
@@ -120,48 +154,7 @@ export class HandlebarsEmailTemplateRenderer extends EmailTemplateRenderer {
     const template = await this.templates.findByName(request.identifier);
     if (!template) throw new EmailTemplateError('template_not_found');
     if (!template.isActive) throw new EmailTemplateError('template_inactive');
-    let source = template.content;
-    if (!source) {
-      try {
-        source = await readFile(join(__dirname, '../../../../options/templates', `${request.identifier}.hbs`), 'utf8');
-      } catch {
-        throw new EmailTemplateError('template_file_not_found');
-      }
-    }
-    if (source.length > 256 * 1024) throw new EmailTemplateError('unsafe_template');
-    try {
-      const variables = templateData(request.variables);
-      inspectTemplate(this.handlebars.parse(source));
-      let html = this.handlebars.compile(source, {
-        strict: true,
-        knownHelpersOnly: true,
-        knownHelpers: { log: false, lookup: false },
-      })(variables, {
-        allowProtoMethodsByDefault: false,
-        allowProtoPropertiesByDefault: false,
-        allowCallsToHelperMissing: false,
-      });
-      if (/^\s*<mjml(?:\s|>)/i.test(html)) {
-        if (/<mj-include\b/i.test(html)) throw new EmailTemplateError('unsafe_template');
-        // Check before lazy require: the server renderer otherwise loads CWD custom component code.
-        // Trusted server filesystem writers can change application code too; they are outside this boundary.
-        await assertNoMjmlConfiguration();
-        const mjml = createRequire(__filename)('mjml') as typeof import('mjml');
-        const result = await mjml(html, {
-          ignoreIncludes: true,
-          useMjmlConfigOptions: false,
-          validationLevel: 'strict',
-          minify: true,
-        });
-        if (result.errors.length) throw new EmailTemplateError('render_failed');
-        html = result.html;
-      }
-      if (Buffer.byteLength(html) > 1024 * 1024) throw new EmailTemplateError('render_failed');
-      return { html, subject: template.subject };
-    } catch (error) {
-      if (error instanceof EmailTemplateError) throw error;
-      // Handlebars/MJML errors can contain source and variable values.
-      throw new EmailTemplateError('render_failed');
-    }
+    const render = await prepareEmailTemplate(request.identifier, template.content);
+    return { html: render(request.variables), subject: template.subject };
   }
 }

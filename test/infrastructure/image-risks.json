@@ -1,0 +1,46 @@
+[
+  {
+    "reason": "M5.0 runtime review. BullMQ pins cron-parser and semver. The logging dependency chain retains glob and minimatch. Reassess parent upgrades and any new use of external patterns, ranges or schedules before the deadline.",
+    "reviewBy": "2027-01-31",
+    "roles": ["backend", "auth"],
+    "platform": "linux/amd64",
+    "severity": "MEDIUM",
+    "findings": [
+      {
+        "id": "CVE-2026-118764",
+        "package": "minimatch",
+        "version": "10.2.5"
+      },
+      {
+        "id": "CVE-2026-118764",
+        "package": "minimatch",
+        "version": "9.0.9"
+      },
+      {
+        "id": "CVE-2026-118773",
+        "package": "glob",
+        "version": "10.5.0"
+      },
+      {
+        "id": "CVE-2026-137058",
+        "package": "cron-parser",
+        "version": "4.9.0"
+      },
+      {
+        "id": "CVE-2026-137201",
+        "package": "semver",
+        "version": "7.8.5"
+      },
+      {
+        "id": "CVE-2026-140006",
+        "package": "minimatch",
+        "version": "10.2.5"
+      },
+      {
+        "id": "CVE-2026-140006",
+        "package": "minimatch",
+        "version": "9.0.9"
+      }
+    ]
+  }
+]

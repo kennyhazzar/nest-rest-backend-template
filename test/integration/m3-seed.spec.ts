@@ -1,8 +1,14 @@
+import { randomBytes, randomUUID } from 'node:crypto';
 import { ConfigService } from '@nestjs/config';
+import { eq } from 'drizzle-orm';
 import { drizzle, NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { Pool } from 'pg';
 import * as schema from '@/common/drizzle/schema';
 import { PasswordServiceAdapter } from '@libs/auth/password-service.adapter';
+import { deliveryOutbox, mail, mailTemplate } from '@libs/database/delivery.schema';
+import { MailTemplateType } from '@/modules/mail/domain';
+import { TemplateRepositoryDrizzle } from '@/modules/mail/infrastructure/repositories/template.repository.drizzle';
+import { checkMailTemplates } from '@/modules/mail/infrastructure/templates/template-preflight';
 import { MigrationService } from '@/modules/migration/migration.service';
 import { UserSeedService } from '@/modules/migration/user-seed.service';
 import { RolesSeedService } from '@/modules/migration/roles-seed.service';
@@ -42,6 +48,160 @@ async function seedFixture(
 }
 
 describe('transactional template seed on disposable PostgreSQL', () => {
+  it('checks a read-only template cutover, concurrent reactivation and pending delivery compatibility', async () => {
+    await seedFixture(async (ctx, pool, db, seed) => {
+      await runOwnedMigrations(ctx.signal);
+      const repo = new TemplateRepositoryDrizzle(db);
+      const name = MailTemplateType.WELCOME;
+      const formatError = 'unsupported_template_format';
+      const content = '<mjml><mj-body /></mjml>';
+      await expect(repo.create({ name, content, subject: 'Fixture' })).rejects.toThrow(formatError);
+      await seed.migrateAndSeed();
+      await expect(checkMailTemplates(drizzle(pool), ctx.dsn.user)).rejects.toThrow('operator_forbidden');
+      const actor = 'template_op_' + randomBytes(8).toString('hex');
+      const password = randomBytes(32).toString('hex');
+      await pool.query('CREATE ROLE m3_delivery_operator NOLOGIN');
+      await pool.query('CREATE ROLE ' + actor + " LOGIN PASSWORD '" + password + "'");
+      await pool.query('GRANT m3_delivery_operator TO ' + actor);
+      const operator = new Pool({
+        ...ctx.dsn,
+        user: actor,
+        password,
+        max: 1,
+        connectionTimeoutMillis: 5000,
+        query_timeout: 15000,
+      });
+      const check = () => checkMailTemplates(drizzle(operator), ctx.dsn.user);
+      const current = async () => (await db.select().from(mailTemplate).where(eq(mailTemplate.name, name)))[0];
+      try {
+        await expect(check()).rejects.toThrow();
+        await pool.query('GRANT SELECT(name,"isActive","deletedAt",content) ON mail_template TO ' + actor);
+        await pool.query('GRANT SELECT(id,"templateKey",purpose,origin,state,"expiresAt",cycle) ON mail TO ' + actor);
+        await pool.query('GRANT SELECT("mailId",cycle,state) ON delivery_outbox TO ' + actor);
+        const initial = await check();
+        expect(initial.ok).toBe(true);
+        expect(initial.templates).toHaveLength(7);
+        expect(initial.templates.filter((r) => r.status === 'fallback')).toHaveLength(4);
+        await pool.query('ALTER TABLE mail ENABLE ROW LEVEL SECURITY');
+        try {
+          await expect(check()).rejects.toThrow();
+        } finally {
+          await pool.query('ALTER TABLE mail DISABLE ROW LEVEL SECURITY');
+        }
+        const notice = eq(mailTemplate.name, MailTemplateType.NOTIFICATION);
+        for (const body of ['{{!comment}}', '{{#if content}}{{content}}{{/if}}']) {
+          await db.update(mailTemplate).set({ content: body }).where(notice);
+          await expect(check()).resolves.toMatchObject({
+            ok: false,
+            templates: expect.arrayContaining([{ name: MailTemplateType.NOTIFICATION, status: 'render_failed' }]),
+          });
+        }
+        await db.update(mailTemplate).set({ content: ' ' }).where(notice);
+        await expect(check()).resolves.toMatchObject({ ok: true });
+        await db.update(mailTemplate).set({ content: null }).where(notice);
+        const contact = eq(mailTemplate.name, MailTemplateType.CONTACT_FORM);
+        await db.update(mailTemplate).set({ content: '{{unknownHelper value}}' }).where(contact);
+        await expect(check()).resolves.toMatchObject({
+          ok: false,
+          templates: expect.arrayContaining([{ name: MailTemplateType.CONTACT_FORM, status: 'render_failed' }]),
+        });
+        await db.update(mailTemplate).set({ content: '<p>{{value}}</p>' }).where(contact);
+        await expect(check()).resolves.toMatchObject({ ok: true });
+        const original = await current();
+        const { id } = original;
+        const target = eq(mailTemplate.id, id);
+        await expect(repo.update(id, { content, subject: 'Rejected' })).rejects.toThrow(formatError);
+        expect(await current()).toEqual(original);
+        // Simulate records left by the former renderer, bypassing the new authoring rules.
+        await db.update(mailTemplate).set({ isActive: null, content }).where(target);
+        await expect(check()).resolves.toMatchObject({
+          ok: false,
+          templates: expect.arrayContaining([{ name, status: 'ambiguous' }]),
+        });
+        await db.update(mailTemplate).set({ isActive: true }).where(target);
+        await expect(check()).resolves.toMatchObject({
+          ok: false,
+          templates: expect.arrayContaining([{ name, status: formatError }]),
+        });
+        await repo.update(id, { isActive: false });
+        const inactive = await current();
+        await expect(check()).resolves.toMatchObject({
+          ok: true,
+          templates: expect.arrayContaining([{ name, status: 'inactive_legacy' }]),
+        });
+        await Promise.all(
+          ['One', 'Two'].map((subject) =>
+            expect(repo.update(id, { isActive: true, subject })).rejects.toThrow(formatError),
+          ),
+        );
+        expect(await current()).toEqual(inactive);
+        const sentinel = randomUUID();
+        await repo.update(id, { content: '<p>' + sentinel + ' {{userName}}</p>', subject: 'Custom', isActive: true });
+        const staleEdit = await pool.query(
+          'UPDATE mail_template SET content=NULL WHERE id=$1 AND content=$2 AND "isActive"=false',
+          [id, content],
+        );
+        expect(staleEdit.rowCount).toBe(0);
+        const repaired = await current();
+        await seed.migrateAndSeed();
+        expect(await current()).toEqual(repaired);
+        const [intent] = await db
+          .insert(mail)
+          .values({
+            to: 'fixture@example.test',
+            origin: 'direct',
+            intentKey: randomUUID(),
+            purpose: 'direct',
+            templateKey: name,
+            state: 'queued',
+            expiresAt: new Date(Date.now() + 3600000),
+          })
+          .returning();
+        const pending = eq(mail.id, intent.id);
+        await db.insert(deliveryOutbox).values({ mailId: intent.id, cycle: 1 });
+        const publication = eq(deliveryOutbox.mailId, intent.id);
+        const direct = await check();
+        expect(direct).toMatchObject({ ok: false, counts: { queued: 1, directReviewRequired: 1 } });
+        expect(JSON.stringify(direct).includes(sentinel)).toBe(false);
+        await repo.update(id, { content: '' });
+        await expect(check()).resolves.toMatchObject({ ok: false, counts: { queued: 1, directReviewRequired: 1 } });
+        await db.update(mail).set({ purpose: 'welcome', origin: 'registration' }).where(pending);
+        await expect(check()).resolves.toMatchObject({ ok: true, counts: { queued: 1, directReviewRequired: 0 } });
+        await db.update(deliveryOutbox).set({ state: 'parked' }).where(publication);
+        await expect(check()).resolves.toMatchObject({ ok: false, counts: { parked: 1 } });
+        await db
+          .update(deliveryOutbox)
+          .set({ state: 'leased', owner: randomUUID(), leaseUntil: intent.expiresAt })
+          .where(publication);
+        await expect(check()).resolves.toMatchObject({ ok: false, counts: { leased: 1 } });
+        await db.update(deliveryOutbox).set({ state: 'ready', owner: null, leaseUntil: null }).where(publication);
+        for (const state of ['preparing', 'dispatching'] as const) {
+          await db
+            .update(mail)
+            .set({ state, workerIncarnation: randomUUID(), deadlineAt: intent.expiresAt })
+            .where(pending);
+          await expect(check()).resolves.toMatchObject({ ok: false, counts: { [state]: 1 } });
+        }
+        await db.update(mail).set({ state: 'retry_wait', workerIncarnation: null, deadlineAt: null }).where(pending);
+        await repo.delete(id);
+        await expect(check()).resolves.toMatchObject({ ok: false, counts: { retry_wait: 1, unavailable: 1 } });
+        await db
+          .update(mail)
+          .set({ expiresAt: new Date(0) })
+          .where(pending);
+        const final = await check();
+        expect(final).toMatchObject({
+          ok: true,
+          counts: { expired: 1 },
+          templates: expect.arrayContaining([{ name, status: 'deleted' }]),
+        });
+        await expect(check()).resolves.toEqual(final);
+      } finally {
+        await operator.end();
+      }
+    });
+  }, 90000);
+
   it('preserves the M2 meaning of nullable blocked on the same legacy administrator', async () => {
     await seedFixture(async (ctx, pool, _db, seed) => {
       await runOwnedMigrations(ctx.signal, '0001');

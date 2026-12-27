@@ -158,6 +158,18 @@ describe('Durable mail worker', () => {
     );
     expect(f.provider.send).not.toHaveBeenCalled();
   });
+  it('records an unsupported format as a permanent preparation failure before dispatch', async () => {
+    const f = fixture();
+    await f.service.tick();
+    f.renderer.render.mockRejectedValue(new EmailTemplateError('unsupported_template_format'));
+    await f.service.process(ref);
+    expect(f.store.finish).toHaveBeenCalledWith(expect.anything(), 'preparing', {
+      state: 'failed_permanent',
+      reason: 'unsupported_template_format',
+    });
+    expect(f.store.beginSend).not.toHaveBeenCalled();
+    expect(f.provider.send).not.toHaveBeenCalled();
+  });
   it('requires confirmed commit before provider I/O; lost final outcome persistence never resubmits', async () => {
     const f = fixture();
     await f.service.tick();

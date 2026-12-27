@@ -202,3 +202,58 @@ test('CI uploads only a successfully validated canonical directory, including fa
   assert(!('continue-on-error' in step));
   assert(!('continue-on-error' in prepare));
 });
+
+test('CI requires the protected smoke and scheduled scans, plus an independent dependency audit', () => {
+  /** @typedef {{run?:string,uses?:string,if?:string,with?:Record<string,unknown>}} Step */
+  /** @typedef {{steps:Step[],if?:string,needs?:string,strategy?:{matrix:Record<string,unknown>}}} Job */
+  /** @typedef {{on:Record<string, unknown>,permissions:Record<string,string>,jobs:Record<string,Job>}} Workflow */
+  function readWorkflow(name = 'quality') {
+    return /** @type {Workflow} */ (
+      yaml.load(readFileSync(path.resolve(__dirname, '../../.github/workflows/' + name + '.yml'), 'utf8'))
+    );
+  }
+  const security = readWorkflow('security');
+  const quality = readWorkflow();
+  assert.deepEqual(quality.jobs.quality.strategy?.matrix, { os: ['ubuntu-24.04', 'windows-2025'] });
+  assert.deepEqual(quality.jobs.infrastructure.strategy?.matrix, { tier: ['integration', 'e2e', 'docker'] });
+  assert.equal(quality.jobs.infrastructure.if, undefined);
+  assert.equal(quality.jobs.infrastructure.needs, 'quality');
+  for (const workflow of [security, quality]) {
+    assert.deepEqual(workflow.permissions, { contents: 'read' });
+    assert.deepEqual(workflow.on.push, { branches: ['main'] });
+    assert(Object.hasOwn(workflow.on, 'pull_request'));
+    assert(!Object.hasOwn(workflow.on, 'pull_request_target'));
+    assert(Object.hasOwn(workflow.on, 'workflow_dispatch'));
+    for (const job of Object.values(workflow.jobs)) {
+      assert(!('continue-on-error' in job));
+      assert(!job.steps.some((s) => 'continue-on-error' in s));
+      assert.equal(
+        job.steps.find((s) => s.uses?.startsWith('actions/checkout@'))?.with?.['persist-credentials'],
+        false,
+      );
+    }
+  }
+  assert.deepEqual(security.on.schedule, [{ cron: '17 4 * * *' }]);
+  assert(!Object.values(security.jobs).some((job) => job.steps.some((s) => s.uses?.includes('upload-artifact'))));
+  const audit = security.jobs['dependency-audit'];
+  assert.equal(audit.if, undefined);
+  assert.equal(audit.needs, undefined);
+  assert(audit.steps.some((s) => s.run === 'pnpm audit:security' && !s.if));
+  const scheduled = security.jobs['scheduled-images'];
+  assert.equal(scheduled.if, "github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'");
+  assert.equal(scheduled.needs, undefined);
+  for (const job of [quality.jobs.infrastructure, scheduled]) {
+    const condition = job === scheduled ? undefined : "matrix.tier == 'docker'";
+    const pull = job.steps.findIndex(
+      (s) => s.run?.startsWith('docker pull ') && s.run.includes('TRIVY_IMAGE') && s.if === condition,
+    );
+    const protectedSmoke = job.steps.findIndex((s) => s.run === 'pnpm test:docker:security' && s.if === condition);
+    assert(pull >= 0 && protectedSmoke > pull);
+    if (job !== scheduled)
+      assert(job.steps.findIndex((s) => s.run === 'pnpm test:diagnostics:runtime') > protectedSmoke);
+  }
+  const { scripts } = require('../../package.json');
+  assert.equal(scripts['test:docker:security'], 'node test/infrastructure/docker-smoke.cjs --security');
+  assert.equal(scripts['audit:security'], 'node test/infrastructure/dependency-audit.cjs');
+  assert.match(scripts['test:infrastructure'], /test\/infrastructure\/security\.test\.cjs/);
+});

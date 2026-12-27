@@ -1,6 +1,6 @@
 // @ts-check
 const assert = require('node:assert/strict');
-const { writeFileSync } = require('node:fs');
+const { readFileSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
 const grpc = require('@grpc/grpc-js');
 const protoLoader = require('@grpc/proto-loader');
@@ -11,6 +11,7 @@ const { verifyBuildContext } = require('./context-smoke.cjs');
 const { httpReady } = require('./readiness.cjs');
 const { writeFailure } = require('./diagnostics.cjs');
 const { captureContainerDiagnostics } = require('./capture-diagnostics.cjs');
+const { buildDigests, inspectImage, inspectRuntime, scanArchive } = require('./runtime-image.cjs');
 
 /** @param {string} url @param {RequestInit} [options] */
 async function request(url, options = {}) {
@@ -56,7 +57,7 @@ async function grpcLogin(port, email, password, sharedSecret) {
 }
 
 /** The optional hook exercises a real runtime failure through the same capture/cleanup path.
- * @param {{beforeRestart?:(context:Awaited<ReturnType<typeof import('./environment.cjs').createEnvironment>>) => Promise<void>, authArguments?:(context:Awaited<ReturnType<typeof import('./environment.cjs').createEnvironment>>) => Promise<string[]>}} [options]
+ * @param {{security?:boolean, beforeRestart?:(context:Awaited<ReturnType<typeof import('./environment.cjs').createEnvironment>>) => Promise<void>, authArguments?:(context:Awaited<ReturnType<typeof import('./environment.cjs').createEnvironment>>) => Promise<string[]>}} [options]
  */
 async function runDockerSmoke(options = {}) {
   /** @type {import('./diagnostics.cjs').DiagnosticContext | undefined} */
@@ -66,18 +67,25 @@ async function runDockerSmoke(options = {}) {
   let failed = false;
   /** @type {unknown} */
   let failure;
-  /** @type {Array<{tag:string,runId:string,hash:string}>} */
-  const builtImages = [];
+  /** @type {Map<'backend'|'auth',import('./runtime-image.cjs').BuiltImage>} */
+  const builtImages = new Map();
+  const stop = new AbortController();
+  /** @type {Awaited<ReturnType<typeof import('./image-security.cjs').prepareImageSecurity>> | undefined} */
+  let security;
   // Keep signals handled through the outer image cleanup as well as fixture work.
   const interrupt = () => {
     process.exitCode = 130;
+    stop.abort();
   };
   const terminate = () => {
     process.exitCode = 143;
+    stop.abort();
   };
   process.on('SIGINT', interrupt);
   process.on('SIGTERM', terminate);
   try {
+    if (options.security) security = await require('./image-security.cjs').prepareImageSecurity(stop.signal);
+    stop.signal.throwIfAborted();
     await withEnvironment('docker-smoke', async (context) => {
       diagnosticContext = context;
       const docker = context.docker;
@@ -96,12 +104,18 @@ async function runDockerSmoke(options = {}) {
           NONCE_LABEL + '=' + nonceHash(context.nonce),
         ];
         const tags = { backend: 'nest-m0-backend:' + context.runId, auth: 'nest-m0-auth:' + context.runId };
-        for (const [role, tag] of Object.entries(tags)) {
-          builtImages.push({ tag, runId: context.runId, hash: nonceHash(context.nonce) });
+        for (const role of /** @type {const} */ (['backend', 'auth'])) {
+          const tag = tags[role];
+          const metadata = path.join(context.tempDir, role + '-build.json');
+          /** @type {import('./runtime-image.cjs').BuiltImage} */
+          const image = { tag, runId: context.runId, hash: nonceHash(context.nonce) };
+          builtImages.set(role, image);
           console.log('Building isolated image ' + role);
           await docker(
             [
               'build',
+              '--metadata-file',
+              metadata,
               ...imageLabels,
               '-f',
               'docker/' + (role === 'auth' ? 'auth-service' : 'backend') + '.Dockerfile',
@@ -111,7 +125,12 @@ async function runDockerSmoke(options = {}) {
             ],
             600000,
           );
+          image.digests = buildDigests(readFileSync(metadata, 'utf8'));
+          image.id = (await inspectImage(image)).Id;
         }
+        const authImage = builtImages.get('auth');
+        const backendImage = builtImages.get('backend');
+        assert(authImage?.id && backendImage?.id && authImage.id !== backendImage.id);
         const config = structuredClone(context.config);
         config.database.host = 'postgres';
         config.database.port = 5432;
@@ -138,11 +157,13 @@ async function runDockerSmoke(options = {}) {
         operation = 'auth-startup';
         // Optional fixture instrumentation stays outside release images and production configuration.
         const authArgs = [...args, ...((await options.authArguments?.(context)) ?? [])];
-        const auth = await context.addContainer('auth-service', tags.auth, authArgs, [50051]);
+        const auth = await context.addContainer('auth-service', authImage.id, authArgs, [50051]);
+        await inspectImage(authImage, auth.id);
         operation = 'auth-readiness';
         await waitFor((signal) => tcpReady(auth.ports['50051'], signal), 'Docker auth-service', 90000, context.signal);
         operation = 'container-startup';
-        const backend = await context.addContainer('backend', tags.backend, args, [3000]);
+        const backend = await context.addContainer('backend', backendImage.id, args, [3000]);
+        await inspectImage(backendImage, backend.id);
         let base = 'http://127.0.0.1:' + backend.ports['3000'];
         const ready = () =>
           waitFor(
@@ -210,30 +231,21 @@ async function runDockerSmoke(options = {}) {
         assert.equal(afterRestart.data.id, beforeRestart.data.id);
         // Verify assets inside the actual runtime images, with no source libs mounted.
         operation = 'runtime-assets';
-        const backendAssets = [
-          'dist/apps/backend/libs/contracts/auth/auth.proto',
-          'dist/apps/backend/apps/backend/src/i18n/en/validation.json',
-          'dist/apps/backend/apps/backend/src/i18n/ru/validation.json',
-          'dist/apps/backend/apps/backend/src/options/templates/welcome.hbs',
-          'dist/apps/backend/apps/backend/src/options/templates/notification.hbs',
-          'dist/apps/backend/apps/backend/src/utils/pino-pretty.cjs',
-          'dist/apps/backend/apps/backend/src/utils/pino-gelf.mjs',
+        const signal = AbortSignal.any([stop.signal, context.signal]);
+        const images = [
+          await inspectRuntime('backend', backendImage, backend.id, signal),
+          await inspectRuntime('auth', authImage, auth.id, signal),
         ];
-        /** @type {Array<[{id:string},string[]]>} */
-        const packagedAssets = [
-          [backend, backendAssets],
-          [auth, ['dist/apps/auth-service/libs/contracts/auth/auth.proto']],
-        ];
-        for (const [container, files] of packagedAssets) {
-          await docker([
-            'exec',
-            container.id,
-            'node',
-            '-e',
-            'const fs=require("node:fs");for(const f of ' +
-              JSON.stringify(files) +
-              '){if(!fs.statSync(f).isFile())throw Error(f)};if(fs.existsSync("/app/libs"))throw Error("Source libs unexpectedly required");',
-          ]);
+        const scanner = security;
+        if (scanner) {
+          for (const image of images) {
+            const [expected, container] = image.role === 'backend' ? [backendImage, backend] : [authImage, auth];
+            await inspectImage(expected, container.id);
+            await scanArchive(image.imageId, signal, async (archivePath) => {
+              await scanner.scanImage({ ...image, archivePath });
+            });
+          }
+          await scanner.verifyPair();
         }
         console.log(
           'Docker smoke PASS: both images, fresh migrations, health, Swagger, REST-to-gRPC login, JWT, restart preserves data and runtime assets.',
@@ -256,31 +268,30 @@ async function runDockerSmoke(options = {}) {
     try {
       /** @type {string[]} */
       const cleanupFailures = [];
-      for (const image of builtImages) {
+      try {
+        await security?.close();
+      } catch {
+        cleanupFailures.push('Image security cleanup failed');
+      }
+      for (const image of builtImages.values()) {
         try {
-          /** @type {Array<{Config:{Labels:Record<string,string>}}>} */
-          const inspected = JSON.parse(await dockerCommand(['image', 'inspect', image.tag]));
-          const labels = inspected[0].Config.Labels;
-          if (
-            labels[OWNER_LABEL] !== OWNER ||
-            labels[RUN_LABEL] !== image.runId ||
-            labels[NONCE_LABEL] !== image.hash
-          ) {
-            throw new Error('Refusing to remove image tag without matching ownership: ' + image.tag);
-          }
+          await inspectImage(image, undefined, 'cleanup');
           await dockerCommand(['image', 'rm', image.tag], 30000);
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
-          if (!/No such image/i.test(message)) cleanupFailures.push(message);
+          if (!(error instanceof Error && /No such image/i.test(error.message)))
+            cleanupFailures.push('Image removal failed');
         }
       }
       if (cleanupFailures.length) throw new Error('Owned image cleanup failed: ' + cleanupFailures.join('\n'));
     } catch (error) {
-      if (!failed) {
-        failed = true;
-        failure = error;
-        operation = 'cleanup';
+      if (failed) {
+        // An expected beforeRestart failure must not make a broken teardown look successful.
+        console.error('Owned image cleanup also failed.');
+        throw new AggregateError([failure, error], 'Docker smoke and cleanup failed', { cause: failure });
       }
+      failed = true;
+      failure = error;
+      operation = 'cleanup';
       throw error;
     } finally {
       if (failed) {
@@ -299,10 +310,15 @@ async function runDockerSmoke(options = {}) {
   }
 }
 
-if (require.main === module)
-  runDockerSmoke().catch((error) => {
-    console.error(error instanceof Error ? error.message : error);
+if (require.main === module) {
+  const args = process.argv.slice(2);
+  const security = args.length === 1 && args[0] === '--security';
+  if (!security && (args.length || process.env.CI !== undefined || process.env.GITHUB_ACTIONS !== undefined))
+    throw new Error('Expected --security for protected Docker smoke');
+  runDockerSmoke({ security }).catch(() => {
+    console.error('Docker smoke failed');
     process.exitCode ||= 1;
   });
+}
 
 module.exports = { runDockerSmoke };
