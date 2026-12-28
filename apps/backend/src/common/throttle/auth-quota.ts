@@ -1,8 +1,11 @@
+import { elapsedMs } from '@libs/observability/events';
+import { recordEvent } from '@libs/observability/logger';
 import { createHash } from 'node:crypto';
 import { isIP } from 'node:net';
 import { ServiceUnavailableException, type OnApplicationShutdown } from '@nestjs/common';
 import { type ThrottlerOptions, type ThrottlerStorage, ThrottlerStorageService } from '@nestjs/throttler';
-import type Redis from 'ioredis';
+import Redis from 'ioredis';
+import { closeRedis } from '@/options/redis-connection';
 
 const limits = {
   login: { limit: 10, ttl: 60_000 },
@@ -106,38 +109,48 @@ export class AuthQuotaStorage implements ThrottlerStorage, OnApplicationShutdown
     // All unmodified Nest keys are SHA-256 digests. A malformed reserved key must never fall back to local limits.
     if (/^[a-f0-9]{64}$/.test(key)) return this.local.increment(key, ttl, limit, blockDuration, name);
     const match = /^quota:v1:(login|forgot):([a-f0-9]{64})$/.exec(key);
-    if (!match || this.client.status !== 'ready') return unavailable();
-    const policy = limits[match[1] as Operation];
-    if (name !== 'default' || limit !== policy.limit || ttl !== policy.ttl || blockDuration !== ttl)
-      return unavailable();
-    const fullKey = ['quota', 'v1', this.namespace, match[1], match[2]].join(':');
-    let reply: unknown;
+    if (!match) return unavailable();
+    const operation = match[1] as Operation;
+    const start = performance.now();
+    let outcome: 'quota_blocked' | 'quota_unavailable' | 'success' = 'quota_unavailable';
     try {
-      reply = await this.client.eval(QUOTA_SCRIPT, 1, fullKey, ttl, limit);
-    } catch {
-      // The write might have succeeded. Neither replay it nor release this request to auth.
-      return unavailable();
+      if (this.client.status !== 'ready') return unavailable();
+      const policy = limits[match[1] as Operation];
+      if (name !== 'default' || limit !== policy.limit || ttl !== policy.ttl || blockDuration !== ttl)
+        return unavailable();
+      const fullKey = ['quota', 'v1', this.namespace, match[1], match[2]].join(':');
+      let reply: unknown;
+      try {
+        reply = await this.client.eval(QUOTA_SCRIPT, 1, fullKey, ttl, limit);
+      } catch {
+        // The write might have succeeded. Neither replay it nor release this request to auth.
+        return unavailable();
+      }
+      if (!Array.isArray(reply) || reply.length !== 2) return unavailable();
+      const [totalHits, remaining] = reply as unknown[];
+      if (
+        typeof totalHits !== 'number' ||
+        !Number.isInteger(totalHits) ||
+        totalHits < 1 ||
+        totalHits > limit + 1 ||
+        typeof remaining !== 'number' ||
+        !Number.isInteger(remaining) ||
+        remaining < 1 ||
+        remaining > ttl
+      )
+        return unavailable();
+      const isBlocked = totalHits > limit;
+      const timeToExpire = Math.ceil(remaining / 1000);
+      outcome = isBlocked ? 'quota_blocked' : 'success';
+      return { totalHits, isBlocked, timeToExpire, timeToBlockExpire: isBlocked ? timeToExpire : 0 };
+    } finally {
+      recordEvent({ event: 'quota', code: 'AUTH_QUOTA', operation, outcome, duration_ms: elapsedMs(start) });
     }
-    if (!Array.isArray(reply) || reply.length !== 2) return unavailable();
-    const [totalHits, remaining] = reply as unknown[];
-    if (
-      typeof totalHits !== 'number' ||
-      !Number.isInteger(totalHits) ||
-      totalHits < 1 ||
-      totalHits > limit + 1 ||
-      typeof remaining !== 'number' ||
-      !Number.isInteger(remaining) ||
-      remaining < 1 ||
-      remaining > ttl
-    )
-      return unavailable();
-    const isBlocked = totalHits > limit;
-    const timeToExpire = Math.ceil(remaining / 1000);
-    return { totalHits, isBlocked, timeToExpire, timeToBlockExpire: isBlocked ? timeToExpire : 0 };
   }
 
-  onApplicationShutdown(): void {
-    this.client.disconnect();
+  async onApplicationShutdown(): Promise<void> {
     this.local.onApplicationShutdown();
+    if (this.client instanceof Redis) await closeRedis(this.client);
+    else this.client.disconnect();
   }
 }

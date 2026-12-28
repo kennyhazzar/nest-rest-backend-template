@@ -44,32 +44,30 @@ export class LoginUserHandler implements ICommandHandler<UserLoginCommand> {
 
       switch (result.failureReason) {
         case LoginFailureReason.NOT_VERIFIED:
-          this.logger.warn(`User login failed: email=${email} reason=user_not_verified`);
+          this.logger.warn('LOGIN_DENIED');
           throw new UnauthorizedException('user.auth.verified');
         case LoginFailureReason.BLOCKED:
-          this.logger.warn(`User login failed: email=${email} reason=user_blocked`);
+          this.logger.warn('LOGIN_DENIED');
           throw new UnauthorizedException('user.auth.blocked');
         case LoginFailureReason.ACCOUNT_LOCKED:
-          this.logger.warn(
-            `User login rejected: email=${email} reason=account_locked lockedUntil=${result.lockedUntil}`,
-          );
+          this.logger.warn('LOGIN_LOCKED');
           throw new ForbiddenException({ message: 'user.auth.accountLocked', lockedUntil: result.lockedUntil });
         case LoginFailureReason.CAPTCHA_REQUIRED:
         case LoginFailureReason.INVALID_CREDENTIALS:
-          this.logger.warn(`User login failed: email=${email} reason=invalid_credentials`);
+          this.logger.warn('LOGIN_DENIED');
           throw new UnauthorizedException({
             message: 'user.auth.invalidCredentials',
             requiresCaptcha: result.requiresCaptcha,
           });
         case LoginFailureReason.USER_NOT_FOUND:
         default:
-          this.logger.warn(`User login failed: email=${email} reason=user_not_found`);
+          this.logger.warn('LOGIN_DENIED');
           throw new UnauthorizedException('user.auth.invalidCredentials');
       }
     }
 
     this.eventBus.publish(new UserLoginSucceededEvent(result.userId, result.email));
-    this.logger.log(`User login succeeded: userId=${result.userId} email=${result.email}`);
+    this.logger.log('LOGIN_SUCCEEDED');
 
     // Issuance has committed. A subsequent read failure cannot safely re-run the login.
     const user = await this.userRepository.findById(result.userId).catch(() => null);

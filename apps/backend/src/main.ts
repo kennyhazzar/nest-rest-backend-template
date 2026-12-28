@@ -1,63 +1,49 @@
-import { NestApplication, NestFactory } from '@nestjs/core';
-import { ConfigService } from '@nestjs/config';
-import { NestFastifyApplication } from '@nestjs/platform-fastify';
-import { Logger } from 'nestjs-pino';
+import type { NestFastifyApplication } from '@nestjs/platform-fastify';
+import { runService } from '@libs/common/runtime-process';
 
-import { AppModule } from './app.module';
-import { configureBackendApplication, createBackendAdapter } from './bootstrap';
-import { preflightDatabase } from '@libs/database/connection';
-import { prepareAuthClient } from '@libs/contracts/auth/grpc-credentials';
-import { reconcileInstalled } from './modules/migration/bootstrap-cli';
-import { EncryptionService } from './common/crypto/encryption.service';
-import { resolveRetentionPolicy } from './modules/retention/retention-policy';
-import { validateBackendIO } from './options/validate-backend-io';
-import { loadConfiguration, isolatedConfig } from '@libs/common/configuration';
-import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
-
-async function bootstrap() {
+void runService('backend', async (lifecycle, telemetry, own) => {
+  const { NestFactory } = await import('@nestjs/core');
+  const { loadConfiguration, isolatedConfig } = await import('../../../libs/common/configuration');
   const snapshot = loadConfiguration('backend');
-  const initialConfig = isolatedConfig(snapshot);
+  const config = isolatedConfig(snapshot);
+  const environment = config.getOrThrow<string>('host.environment');
+  const production = environment === 'production';
+  telemetry.configure(environment, config.get<string>('log.level'));
+  const { prepareAuthClient, authDeadlineMs } = await import('../../../libs/contracts/auth/grpc-credentials');
+  const { resolveAuthConfiguration } = await import('../../../libs/auth/auth-configuration');
+  const { preflightDatabase } = await import('../../../libs/database/connection');
+  const { reconcileInstalled } = await import('./modules/migration/bootstrap-cli');
   prepareAuthClient(snapshot);
-  if (initialConfig.get('host.environment') === 'production') {
-    validateBackendIO(initialConfig);
+  if (production) {
+    const { validateBackendIO } = await import('./options/validate-backend-io');
+    const { resolveRetentionPolicy } = await import('./modules/retention/retention-policy');
+    const { EncryptionService } = await import('./common/crypto/encryption.service');
+    validateBackendIO(config);
     resolveRetentionPolicy(snapshot.retention);
-    new EncryptionService(initialConfig);
-    if (initialConfig.getOrThrow<number>('host.port') > 65535) throw new Error('CONFIG_FORMAT_INVALID');
+    new EncryptionService(config);
+    if (config.getOrThrow<number>('host.port') > 65535) throw new Error('CONFIG_FORMAT_INVALID');
   }
-  const authConfiguration = resolveAuthConfiguration((key) => initialConfig.get<unknown>(key));
-  await preflightDatabase(snapshot, 'backend', reconcileInstalled);
+  lifecycle.drainingSignal.throwIfAborted();
+  lifecycle.configure(
+    config.get<number>('mailer.sendTimeoutMs', 10000),
+    authDeadlineMs(config.get('grpc.authService.deadlineMs')),
+  );
+  const auth = resolveAuthConfiguration((key) => config.get<unknown>(key));
+  await preflightDatabase(snapshot, 'backend', reconcileInstalled, lifecycle.drainingSignal);
+  const { AppModule } = await import('./app.module');
+  const { configureBackendApplication, createBackendAdapter } = await import('./bootstrap');
+  lifecycle.drainingSignal.throwIfAborted();
   const app = await NestFactory.create<NestFastifyApplication>(
-    AppModule.register(snapshot),
-    createBackendAdapter(authConfiguration.trustedProxies),
+    AppModule.register(snapshot, lifecycle),
+    createBackendAdapter(auth.trustedProxies),
     {
       abortOnError: false,
-      bufferLogs: true,
-      autoFlushLogs: false,
+      ...(production ? { logger: telemetry } : { bufferLogs: true, autoFlushLogs: false }),
     },
   );
+  own(() => app.close());
+  lifecycle.drainingSignal.throwIfAborted();
   await configureBackendApplication(app);
-
-  const configService = app.get(ConfigService);
-  const logger = app.get(Logger);
-  const port = configService.get<number>('host.port', 3000);
-  const hostname = configService.get<string>('host.hostname', 'localhost');
-  const environment = configService.getOrThrow<string>('host.environment');
-
-  await app.listen(port, hostname);
-  logger.log(
-    `Application is running on: "http://${hostname}:${port}/" on environment: "${environment}"`,
-    NestApplication.name,
-  );
-
-  if (!configService.get<boolean>('observability.zabbix.enabled', false)) {
-    logger.warn(
-      'Zabbix monitoring is disabled. Backend will continue to run and write local service logs only.',
-      NestApplication.name,
-    );
-  }
-}
-
-bootstrap().catch(() => {
-  process.stderr.write('BACKEND_BOOTSTRAP_FAILED\n');
-  process.exit(1);
+  lifecycle.drainingSignal.throwIfAborted();
+  await app.listen(config.get<number>('host.port', 3000), config.get<string>('host.hostname', 'localhost'));
 });

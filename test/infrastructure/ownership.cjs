@@ -160,20 +160,22 @@ async function docker(args, timeout = 30_000, signal) {
   return result.stdout.trim();
 }
 
-/** @param {OwnershipProof} proof */
-async function inspectDatabaseContainer(proof) {
-  const raw = /** @type {unknown} */ (JSON.parse(await docker(['inspect', '--type', 'container', proof.containerId])));
+/** @param {OwnershipProof} proof @param {AbortSignal} [signal] */
+async function inspectDatabaseContainer(proof, signal) {
+  const raw = /** @type {unknown} */ (
+    JSON.parse(await docker(['inspect', '--type', 'container', proof.containerId], 30000, signal))
+  );
   if (!Array.isArray(raw) || raw.length !== 1) throw new Error('Owned database container was not found');
   validateDockerIdentity(proof, raw[0]);
 }
 
 /** Verify on the same connection that will execute cleanup/migrations. No writes here.
- * @param {import('pg').ClientBase} client @param {TestDsn} dsn @param {string | undefined} [proofPath]
+ * @param {import('pg').ClientBase} client @param {TestDsn} dsn @param {string | undefined} [proofPath] @param {AbortSignal} [signal]
  */
-async function assertOwnedDatabase(client, dsn, proofPath = process.env.TEST_PROOF_FILE) {
+async function assertOwnedDatabase(client, dsn, proofPath = process.env.TEST_PROOF_FILE, signal) {
   const proof = readProof(proofPath, dsn);
   assertConfigurationMatchesDsn(dsn);
-  await inspectDatabaseContainer(proof);
+  await inspectDatabaseContainer(proof, signal);
   const identity = await client.query(
     'SELECT current_database() AS database, current_user AS user, system_identifier::text FROM pg_control_system()',
   );

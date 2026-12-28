@@ -42,7 +42,11 @@ async function main() {
   const expected = loadPrograms(join(root, 'drizzle/migrations')).map(({ when, hash }) => ({ when, hash }));
   for (const app of ['backend', 'auth-service']) {
     const appRoot = join(root, 'dist', 'apps', app);
-    requireFile(join(appRoot, 'apps', app, 'src', 'main.js'));
+    const entrypoint = requireFile(join(appRoot, 'apps', app, 'src', 'main.js'));
+    // Nest's path transformer can leave dynamic imports in CommonJS output unmodified.
+    assert.doesNotMatch(readFileSync(entrypoint, 'utf8'), /(?:require|import)\(["']@(?:libs)?\//);
+    requireFile(join(appRoot, 'libs/common/runtime-process.js'));
+    requireFile(join(appRoot, 'libs/observability/logger.js'));
     for (const name of [
       'common/runtime-profile',
       'common/tls-material',
@@ -70,6 +74,7 @@ async function main() {
 
   const backendSource = join(root, 'dist', 'apps', 'backend', 'apps', 'backend', 'src');
   requireFile(join(backendSource, 'modules/migration/bootstrap-cli.js'));
+  requireFile(join(backendSource, 'operations/inspect-cli.js'));
   for (const locale of ['en', 'ru']) {
     for (const namespace of ['common', 'notification', 'user', 'validation']) {
       const dictionary = requireFile(join(backendSource, 'i18n', locale, `${namespace}.json`));

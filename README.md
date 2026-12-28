@@ -35,7 +35,7 @@ NestJS REST API template with CQRS, CASL authorization, cookie/JWT authenticatio
 - In-app feed and optional email notifications respecting user preferences
 - SVG CAPTCHA preparation and activation with a PostgreSQL inventory, Redis hints and versioned S3 assets
 - Admin module: dashboard stats, access-log audit trail, system settings
-- Health checks (`@nestjs/terminus`), request IDs, structured Pino logs, optional Graylog/Elasticsearch/Zabbix
+- Health checks, server-generated request IDs, bounded shutdown and structured operational events
 - Field-level AES-256-GCM encryption service for sensitive columns
 - Docker Compose for local infra (Postgres, Redis, MinIO, Mailpit)
 
@@ -51,7 +51,7 @@ NestJS REST API template with CQRS, CASL authorization, cookie/JWT authenticatio
 | Queues              | BullMQ over Redis (`@nestjs/bullmq`)                                |
 | Object storage      | S3-compatible (`nestjs-s3`, `@aws-sdk/client-s3`) — MinIO locally    |
 | Mail                | Own `EmailProvider` + Nodemailer 10 SMTP; HTML and Handlebars templates |
-| Logging             | `nestjs-pino` (Pino), optional Graylog/Elasticsearch transports     |
+| Logging             | Allowlisted JSON in production, development Pino transports |
 | Config              | `@nestjs/config` + custom YAML loader with `${VAR}` env substitution |
 | Validation          | `class-validator` / `class-transformer`                             |
 | API docs            | `@nestjs/swagger` at `/api/docs` in development/test                             |
@@ -217,8 +217,8 @@ Key top-level config sections (see `config.yaml.example` for the full annotated 
 | `s3`        | S3 endpoint, credentials and versioned private bucket |
 | `mailer`    | Required SMTP provider configuration; invalid/missing values fail at boot |
 | `throttle`  | local defaults and dedicated production Redis for login and recovery                                            |
-| `graylog`   | optional GELF log shipping                                                |
-| `kibana`    | optional Elasticsearch log shipping (via `pino-elasticsearch`)            |
+| `graylog`   | development GELF log shipping |
+| `kibana`    | development Elasticsearch log shipping (via `pino-elasticsearch`) |
 
 ## Modules
 
@@ -269,7 +269,7 @@ Submission outcomes are deliberately separate:
 
 Use `mail.state` and the attempt ledger for submission outcomes. Known temporary rejections have bounded retries. Partial acceptance, ambiguous transport errors and a lost acknowledgement after dispatch require an operator decision. A delivery receipt requires a separate external mechanism. See [recovery operations](docs/data-recovery.md).
 
-SMTP connection/greeting/socket timeouts default to 5 seconds and the overall send deadline to 10 seconds. Native per-message cancellation closes the owned connection; an already-aborted signal prevents dispatch. Shutdown hooks are enabled for SIGINT/SIGTERM: the adapter stops new work, aborts active sends, awaits their completion and closes its transport. TLS certificate validation stays enabled. Port 465 defaults to implicit TLS; production requires implicit TLS or mandatory STARTTLS. Development Mailpit uses `secure: false`, `requireTLS: false` and needs no credentials. Raw SMTP logging is disabled, and submission logs contain only category/counts, with no addresses, subjects, bodies, reset links, credentials or provider message IDs.
+SMTP connection/greeting/socket timeouts default to 5 seconds and the overall send deadline to 10 seconds. Native per-message cancellation closes the owned connection; an already-aborted signal prevents dispatch. On SIGINT or SIGTERM both services stop admitting new work. The backend drains active sends, aborts overdue I/O and reserves time to persist the outcome. Follow the [shutdown procedure](docs/operations.md) before terminating a worker. TLS certificate validation stays enabled. Port 465 defaults to implicit TLS; production requires implicit TLS or mandatory STARTTLS. Development Mailpit uses `secure: false`, `requireTLS: false` and needs no credentials. Raw SMTP logging is disabled, and submission logs contain only category/counts, with no addresses, subjects, bodies, reset links, credentials or provider message IDs.
 
 #### Local SMTP configuration
 
@@ -342,10 +342,10 @@ The access-log audit trail is populated by event handlers (`admin/application/ha
 | Method | Path            | Checks                                          |
 | ------ | ---------------- | -------------------------------------------------- |
 | GET    | `/api/v1/health`         | DB ping + heap/RSS memory thresholds (`@nestjs/terminus`) |
-| GET    | `/api/v1/health/ready`   | DB ping only                                       |
+| GET    | `/api/v1/health/ready`   | Serving and bounded PostgreSQL probe |
 | GET    | `/api/v1/health/live`    | Process liveness (no dependencies)                 |
 
-Only the probe network may reach these versioned routes. They skip request throttling. Readiness checks PostgreSQL only. Test auth RPC, quotas and delivery separately. See the [route policy](docs/ingress.md).
+Only the probe network may reach these versioned routes. They skip request throttling. Readiness requires a serving process and PostgreSQL. It returns 503 during drain even after a successful probe. Test auth RPC, quotas and delivery separately. See the [route policy](docs/ingress.md).
 
 ### Migration
 
@@ -361,7 +361,7 @@ Not a REST module — an `OnModuleInit` hook that runs seeding (roles, permissio
 - **Magic links**: request-side CQRS code and a table exist, but no public request/consume endpoint or login RPC is registered. This remains dormant; it is not an available passwordless authentication method.
 - **RBAC**: `user_role` + `role_permission` define `(roleType, action, subject)` triples. Access checks use the current active user/session/role; permission decisions read PostgreSQL rather than treating a process/Redis cache as authority. `@Policy` and `JwtAuthGuard`/`PoliciesGuard` remain the route conventions.
 - **Field-level encryption**: `EncryptionService` (`common/crypto/encryption.service.ts`) does AES-256-GCM for sensitive columns that need to be stored reversibly, plus a one-way SHA-256 mode for values that only need equality lookups (e.g. device tokens). Not currently wired into the `user` table's own fields — available for any module that needs it.
-- **Auth diagnostics**: authentication RPC failures use finite technical codes before framework logging. Pino structural redaction and allowlisted CI artifacts remain useful controls; they do not prove that arbitrary free-text logs across the entire application are secret-free. Global logging modernization remains separate work.
+- **Auth diagnostics** use finite technical outcomes. The production event contract excludes raw request bodies, validation values, exception text and provider replies. CI artifacts use a separate allowlist.
 
 ## Background jobs
 
@@ -379,10 +379,9 @@ Translation files live under `apps/backend/src/i18n/{ru,en}/*.json`, split by na
 
 ## Observability
 
-- **Logging**: `nestjs-pino`, pretty-printed in dev, JSON in prod. Optional additional transports, toggled purely by config presence: file (`log.file.*`), Graylog/GELF (`graylog.*`), Elasticsearch (`kibana.host`, via `pino-elasticsearch`).
-- **Health checks**: see [Health module](#health) above.
-- **Zabbix**: no Zabbix client code exists in the app itself — `observability.zabbix.enabled` is a config flag that makes `main.ts` log a warning at boot when monitoring isn't wired up. The integration is a **separate, optional** `docker/docker-compose.zabbix.yaml` stack (zabbix-server/web/agent2) that attaches to the same Docker network and monitors the backend by tailing the same `./logs` volume the backend writes to when `LOG_FILE_ENABLED=true`. It is not started by `pnpm docker` and must be brought up explicitly.
-- **Request IDs**: every response carries `X-Request-Id` (respects an inbound `x-request-id` header if it matches a safe pattern, otherwise generates one) — correlate a client-reported issue with server logs.
+- Both services emit finite JSON events in production. Essential lifecycle and incident signals remain visible at restrictive log levels. Configure collection and operator acknowledgements outside the application. See [events and alerts](docs/operational-signals.md).
+- The backend generates a fresh `X-Request-Id` for each application request and ignores inbound IDs. Use the response ID to correlate supported HTTP and RPC events. Keep IDs out of metric labels.
+- Follow [service operations](docs/operations.md) for admission, shutdown budgets and dependency checks. Use [recovery admission](docs/recovery-drill.md) before reopening a restored installation. The read-only inspection tools run as separate CLI roles.
 
 ## Database & migrations
 

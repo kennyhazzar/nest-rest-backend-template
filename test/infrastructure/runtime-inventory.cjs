@@ -96,7 +96,14 @@ async function inventory(role, cmd, assets) {
   });
   assert(
     invalid.status === 1 &&
-      invalid.stderr.trim() === (role === 'auth' ? 'AUTH_SERVICE_BOOTSTRAP_FAILED' : 'BACKEND_BOOTSTRAP_FAILED') &&
+      invalid.stderr ===
+        JSON.stringify({
+          v: 1,
+          service: app,
+          event: 'bootstrap_failed',
+          code: role === 'auth' ? 'AUTH_SERVICE_BOOTSTRAP_FAILED' : 'BACKEND_BOOTSTRAP_FAILED',
+        }) +
+          '\n' &&
       !invalid.stdout,
   );
   const proto = dist + 'libs/contracts/auth/auth.proto';
@@ -111,6 +118,7 @@ async function inventory(role, cmd, assets) {
     assert.equal(typeof (await import('./' + source + 'utils/pino-gelf.mjs')).default, 'function');
     assert(fs.statSync(source + 'modules/mail/infrastructure/operator-cli.js').isFile());
     assert(fs.statSync(source + 'modules/migration/bootstrap-cli.js').isFile());
+    assert(fs.statSync(source + 'operations/inspect-cli.js').isFile());
     const migration = dist + 'apps/backend/scripts/migrate.cjs';
     const probe = fs.mkdtempSync('/tmp/profile-');
     try {

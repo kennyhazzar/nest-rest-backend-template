@@ -1,4 +1,19 @@
 import { createHmac, randomBytes, randomUUID } from 'node:crypto';
+import {
+  Metadata,
+  Server,
+  ServerCredentials,
+  status,
+  type ServiceDefinition,
+  type handleUnaryCall,
+} from '@grpc/grpc-js';
+import { loadSync } from '@grpc/proto-loader';
+import type { CommandBus } from '@nestjs/cqrs';
+import { ClientGrpcProxy } from '@nestjs/microservices';
+import { ServiceUnavailableException } from '@nestjs/common';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
+import { authClientOptions } from '@libs/contracts/auth/grpc-credentials';
+import { AuthGrpcGatewayAdapter } from '@/modules/users/infrastructure/adapters/auth-grpc-gateway.adapter';
 import { Pool } from 'pg';
 import { drizzle, NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { and, eq, isNull } from 'drizzle-orm';
@@ -18,7 +33,13 @@ import { digestAuthToken } from '@libs/auth/auth-token';
 import { hashCaptchaSubject } from '@libs/auth/captcha-proof';
 import { PasswordService } from '@libs/auth/password.service';
 import { PasswordServiceAdapter } from '@libs/auth/password-service.adapter';
-import { LoginFailureReason } from '@libs/contracts/auth';
+import {
+  AUTH_RPC_METADATA_KEY,
+  LoginFailureReason,
+  resolveAuthProtoPath,
+  type LoginRequest,
+  type RefreshTokensRequest,
+} from '@libs/contracts/auth';
 import { credentialsFor } from '../../apps/auth-service/src/modules/auth/application/auth-policy';
 import { PayloadVault } from '@libs/delivery/payload-vault';
 import { mail as mailRow } from '@libs/database/delivery.schema';
@@ -35,10 +56,14 @@ import { RefreshTokensCommand } from '../../apps/auth-service/src/modules/auth/a
 import { ResetPasswordCommand } from '../../apps/auth-service/src/modules/auth/application/commands/reset-password.command';
 import { ChangePasswordCommand } from '../../apps/auth-service/src/modules/auth/application/commands/change-password.command';
 import { LogoutCommand } from '../../apps/auth-service/src/modules/auth/application/commands/logout.command';
-import { authOperationFailureCode } from '../../apps/auth-service/src/modules/auth/presentation/auth.grpc.controller';
+import {
+  AuthGrpcController,
+  authOperationFailureCode,
+} from '../../apps/auth-service/src/modules/auth/presentation/auth.grpc.controller';
 import { UserRepositoryDrizzle } from '../../apps/backend/src/modules/users/infrastructure/repositories/drizzle/user-repository.drizzle';
 import { authTestConfiguration } from '../unit/auth-core.fixture';
 import { assertTestDatabaseOwned } from '../setup/database';
+import { inspectWindow } from '../setup/operational-snapshot';
 import { parseTestDsn } from '../infrastructure/ownership.cjs';
 
 type AuthDatabase = NodePgDatabase<typeof authSchema>;
@@ -335,6 +360,127 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
     expect(one.rows[0].pid === two.rows[0].pid).toBe(false);
   });
 
+  it.each(['Login', 'RefreshTokens'] as const)(
+    'T02 drains one admitted %s after the caller disconnects',
+    async (method) => {
+      const account = await seedUser();
+      const original = method === 'RefreshTokens' ? await seedSession(account.id) : undefined;
+      const pool = new Pool({ ...parseTestDsn(), connectionTimeoutMillis: 5000, query_timeout: 15000, max: 1 });
+      const state = repository(drizzle(pool, { schema: authSchema }));
+      const lifecycle = new RuntimeLifecycle();
+      let closing = false;
+      lifecycle.onClose(async () => {
+        closing = true;
+        await pool.end();
+      });
+      const entered = deferred(),
+        resume = deferred(),
+        cancelled = deferred();
+      const hold = async () => {
+        entered.release();
+        await boundedBarrier(resume.promise);
+      };
+      const verifier = new PasswordServiceAdapter(config);
+      verifier.verifyPassword = async (hash, input) => {
+        const valid = await passwords.verifyPassword(hash, input);
+        await hold(); // Between Argon2 and acquiring the user lock.
+        return valid;
+      };
+      let dispatches = 0;
+      const commands = {
+        async execute(command: LoginCommand | RefreshTokensCommand) {
+          dispatches++;
+          if (command instanceof LoginCommand) return login(state, verifier).execute(command);
+          const result = await rotate(state).execute(command);
+          await hold(); // Transaction committed, response has not been sent.
+          return result;
+        },
+      };
+      const controller = new AuthGrpcController(commands as unknown as CommandBus, config, lifecycle);
+      const server = new Server();
+      let client: ClientGrpcProxy | undefined;
+      const abort = new AbortController();
+      try {
+        const serve: handleUnaryCall<unknown, unknown> = (call, callback) => {
+          call.once('cancelled', cancelled.release);
+          const result =
+            method === 'Login'
+              ? controller.login(call.request as LoginRequest, call.metadata, call)
+              : controller.refreshTokens(call.request as RefreshTokensRequest, call.metadata, call);
+          void result.then(
+            (reply) => callback(null, reply),
+            () => callback({ code: status.INTERNAL }),
+          );
+        };
+        server.addService(loadSync(resolveAuthProtoPath())['auth.AuthService'] as ServiceDefinition, {
+          [method]: serve,
+        });
+        const port = await new Promise<number>((resolve, reject) =>
+          server.bindAsync('127.0.0.1:0', ServerCredentials.createInsecure(), (error, port) =>
+            error ? reject(error) : resolve(port),
+          ),
+        );
+        client = new ClientGrpcProxy(authClientOptions({ url: '127.0.0.1:' + port }, 'test'));
+        const gateway = new AuthGrpcGatewayAdapter(client, config);
+        gateway.onModuleInit();
+        lifecycle.serve();
+        const metadata = new Metadata();
+        metadata.set(AUTH_RPC_METADATA_KEY, config.getOrThrow<string>('grpc.authService.sharedSecret'));
+        const incoming = { getDeadline: () => Date.now() + 5000, getAuthContext: () => ({}), cancelled: false };
+        const probe = (cancelled: boolean) =>
+          controller.refreshTokens({ refreshToken: 'probe' }, metadata, { ...incoming, cancelled });
+        await expect(probe(true)).rejects.toMatchObject({ error: { code: status.CANCELLED } });
+        expect(dispatches).toBe(0);
+        const context = { deadlineEpochMs: Date.now() + 15000, signal: abort.signal };
+        const invocation = original
+          ? gateway.refreshTokens({ refreshToken: original.refreshToken }, context)
+          : gateway.login({ email: account.email, password: randomUUID() }, context);
+        const pending = outcome(
+          invocation.then(
+            () => false,
+            (error: unknown) =>
+              error instanceof ServiceUnavailableException &&
+              error.message === (original ? 'user.auth.refreshOutcomeUnknown' : 'user.auth.dependencyUnavailable'),
+          ),
+        );
+        await waitForEntry(entered.promise, pending);
+        const stop = lifecycle.stop();
+        abort.abort();
+        expect(value(await pending)).toBe(true);
+        await boundedBarrier(cancelled.promise);
+        await expect(probe(false)).rejects.toMatchObject({ error: { code: status.UNAVAILABLE } });
+        const family = async () =>
+          right
+            .select({ consumed: refresh.consumedAt, revoked: refresh.isRevoked })
+            .from(refresh)
+            .where(eq(refresh.userId, account.id));
+        const strikes = async () =>
+          (await right.select({ count: user.failedLoginAttempts }).from(user).where(eq(user.id, account.id)))[0].count;
+        if (original) expect((await family()).length).toBe(2);
+        else expect(await strikes()).toBe(0);
+        expect(lifecycle.activeCount).toBe(1);
+        expect(closing).toBe(false);
+        await pool.query('SELECT 1');
+        resume.release();
+        expect(await stop).toEqual({ failed: false, timedOut: false, activeCount: 0 });
+        expect(closing).toBe(true);
+        expect(dispatches).toBe(1);
+        if (original) {
+          const rows = await family();
+          expect(rows).toHaveLength(2);
+          expect(rows.filter((row) => row.consumed !== null)).toHaveLength(1);
+          expect(rows.every((row) => !row.revoked)).toBe(true);
+        } else expect(await strikes()).toBe(1);
+      } finally {
+        abort.abort();
+        resume.release();
+        await lifecycle.stop();
+        client?.close();
+        server.forceShutdown();
+      }
+    },
+  );
+
   it('commits at most one refresh successor then revokes only the reused family', async () => {
     const account = await seedUser();
     const original = await seedSession(account.id);
@@ -536,6 +682,8 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
     const firstProof = await seedProof(account.email);
     const secondProof = await seedProof(account.email);
     const notices = () => left.select({ id: mailRow.id }).from(mailRow).where(eq(mailRow.recipientUserId, account.id));
+    const observedLocks = async () => (await inspectWindow(monitor)).report.counters.lockouts5m;
+    const baselineLocks = await observedLocks();
     const lockedLogin = (state: AuthStateRepositoryDrizzle) => new LoginHandler(state, passwords, issuer, config);
     const wrongPassword = randomBytes(24).toString('base64url');
     await monitor.query(
@@ -558,6 +706,7 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
         .where(eq(user.id, account.id));
       expect(unchanged).toEqual({ count: 4, until: null });
       expect(await notices()).toHaveLength(0);
+      expect(await observedLocks()).toBe(baselineLocks);
     } finally {
       await monitor.query('DROP TRIGGER m3_owned_lock_barrier ON delivery_outbox');
       await monitor.query('DROP FUNCTION m3_owned_lock_barrier()');
@@ -569,6 +718,7 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
     expect(results.every((result) => !result.success)).toBe(true);
     expect(results.filter((result) => result.failureReason === LoginFailureReason.ACCOUNT_LOCKED)).toHaveLength(1);
     expect(await notices()).toHaveLength(1);
+    expect(await observedLocks()).toBe(baselineLocks + 1);
     const [before] = await left
       .select({ count: user.failedLoginAttempts, until: user.lockedUntil })
       .from(user)
@@ -579,7 +729,11 @@ describe('M2 real PostgreSQL auth transitions and independent connections', () =
       .where(eq(captchaProof.id, secondProof.proof.id));
     expect(before.count).toBe(5);
     expect(unused.consumed === null).toBe(true);
-    await lockedLogin(repository()).execute(new LoginCommand(account.email, wrongPassword, '', '', secondProof.token));
+    const repeated = await lockedLogin(repository()).execute(
+      new LoginCommand(account.email, wrongPassword, '', '', secondProof.token),
+    );
+    expect(repeated.failureReason).toBe(LoginFailureReason.ACCOUNT_LOCKED);
+    expect(await observedLocks()).toBe(baselineLocks + 1);
     const [after] = await left.select({ until: user.lockedUntil }).from(user).where(eq(user.id, account.id));
     expect(after.until?.getTime()).toBe(before.until?.getTime());
     expect(await notices()).toHaveLength(1);

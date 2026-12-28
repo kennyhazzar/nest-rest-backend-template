@@ -26,7 +26,7 @@ export class UserCreateHandler implements ICommandHandler<UserCreateCommand> {
 
     const exists = await this.userRepository.existsByEmail(email);
     if (exists) {
-      this.logger.warn(`User creation rejected: email=${email} reason=email_already_exists`);
+      this.logger.warn('CREATE_USER_DENIED');
       throw new BadRequestException('user.email.alreadyExists');
     }
 
@@ -51,7 +51,7 @@ export class UserCreateHandler implements ICommandHandler<UserCreateCommand> {
     });
 
     const created = await this.userRepository.create(user, { welcome: true });
-    this.logger.log(`User created: userId=${created.id} email=${created.email} roleId=${created.roleId ?? 'none'}`);
+    this.logger.log('USER_CREATED');
 
     // Publish UserCreatedEvent for other modules to react (e.g., notifications)
     this.eventBus.publish(new UserCreatedEvent(created.id, created.email, created.name, created.surname));

@@ -1,4 +1,5 @@
 import { ServiceUnavailableException } from '@nestjs/common';
+import { serverRequestId } from '@/common/http-log-summary';
 import type { FastifyReply } from 'fastify';
 import type { AuthCallContext } from '../../domain/services/auth-gateway.port';
 
@@ -16,7 +17,11 @@ export async function withAuthCall<T>(
   try {
     if (response.destroyed || response.writableFinished)
       throw new ServiceUnavailableException('user.auth.dependencyUnavailable');
-    const result = await operation({ signal: controller.signal, deadlineEpochMs: Date.now() + deadlineMs });
+    const result = await operation({
+      signal: controller.signal,
+      deadlineEpochMs: Date.now() + deadlineMs,
+      requestId: serverRequestId(response),
+    });
     if (controller.signal.aborted || response.destroyed)
       throw new ServiceUnavailableException('user.auth.dependencyUnavailable');
     return result;

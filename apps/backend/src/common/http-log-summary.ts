@@ -1,20 +1,20 @@
-/** Keep recovery query strings and request headers out of structured HTTP log bindings. */
-export function httpLogPath(url: unknown): string | undefined {
-  return typeof url === 'string' ? url.split(/[?#]/, 1)[0] : undefined;
+import { correlationId, isRoute, requestMethod } from '@libs/observability/events';
+
+const requests = new WeakMap<object, string>();
+export function rememberRequest(response: object, id: string) {
+  requests.set(response, id);
 }
 
-export function summarizeHttpLogRequest(request: {
-  id?: unknown;
-  method?: unknown;
-  url?: unknown;
-  remoteAddress?: unknown;
-  remotePort?: unknown;
-}) {
+export function serverRequestId(response: object) {
+  return correlationId(requests.get(response));
+}
+
+/** The local Pino middleware runs before routing. Neither raw paths nor IPs belong in its bindings. */
+export function summarizeHttpLogRequest(request: { id?: unknown; method?: unknown; routeOptions?: { url?: unknown } }) {
+  const route = request.routeOptions?.url;
   return {
-    id: request.id,
-    method: request.method,
-    url: httpLogPath(request.url),
-    remoteAddress: request.remoteAddress,
-    remotePort: request.remotePort,
+    id: correlationId(request.id),
+    method: requestMethod(typeof request.method === 'string' ? request.method : 'OTHER'),
+    route: isRoute(route) ? route : 'unmatched',
   };
 }

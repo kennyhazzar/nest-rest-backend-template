@@ -92,7 +92,7 @@ describe('versioned CAPTCHA on owned PostgreSQL, Redis and MinIO', () => {
   });
   afterAll(async () => {
     await Promise.all([worker?.onModuleDestroy(), second?.onModuleDestroy(), gc?.onModuleDestroy()]);
-    cache?.onModuleDestroy();
+    await cache?.onModuleDestroy();
     client?.destroy();
     await pool?.end();
     await ctx?.cleanup();
@@ -361,7 +361,7 @@ describe('versioned CAPTCHA on owned PostgreSQL, Redis and MinIO', () => {
       );
     } finally {
       await rebuilding.onModuleDestroy();
-      recovered.onModuleDestroy();
+      await recovered.onModuleDestroy();
     }
     const orphan = storage.objectKey(randomUUID()),
       recent = storage.objectKey(randomUUID()),

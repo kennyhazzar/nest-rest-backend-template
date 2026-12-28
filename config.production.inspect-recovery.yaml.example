@@ -1,0 +1,22 @@
+role: inspect
+host:
+  environment: production
+database:
+  username: template_restore_reader
+  password: ${INSPECT_RECOVERY_PASSWORD:?required}
+  host: ${INSPECT_RECOVERY_HOST:?required}
+  port: ${INSPECT_RECOVERY_PORT:-5432}
+  ssl: true
+  db: ${INSPECT_RECOVERY_DB:?required}
+  caFile: /run/secrets/template/database-ca.crt
+inspection:
+  action: verify-restore
+  manifestFile: /run/secrets/template/restore.ndjson
+s3:
+  endpoint: ${INSPECT_RECOVERY_ENDPOINT:?required}
+  bucket: ${INSPECT_RECOVERY_BUCKET:?required}
+  region: ${INSPECT_RECOVERY_REGION:?required}
+  forcePathStyle: ${INSPECT_RECOVERY_PATH_STYLE:-false}
+  caFile: /run/secrets/template/storage-ca.crt
+  accessKey: ${INSPECT_RECOVERY_STORAGE_ID:?required}
+  secretKey: ${INSPECT_RECOVERY_STORAGE_SECRET:?required}

@@ -253,13 +253,18 @@ async function withEnvironment(tier, work, secure = false) {
   return runWithContext(await createEnvironment(tier, secure), work);
 }
 
-/** @param {Tier} tier */
-async function createEnvironment(tier, secure = false) {
+/** Only this runner can issue a network lease, after retiring its original database.
+ * The replacement has independent proof, labels, credentials and a fresh cluster. */
+const leases = new WeakSet();
+/** @typedef {{name:string,id:string,run:string,ownerHash:string,signal:AbortSignal}} Lease */
+/** @param {Tier} tier @param {boolean} [secure] @param {Lease} [lease] */
+async function createEnvironment(tier, secure = false, lease) {
+  if (lease && (!leases.has(lease) || tier !== 'integration' || !secure)) throw new Error('Unproven recovery network');
   const subnetPolicy = networkPolicy();
   const suffix = randomBytes(10).toString('hex');
   const runId = `m0-${suffix}`;
   const nonce = randomBytes(32).toString('hex');
-  const networkName = `${runId}-network`;
+  const networkName = lease?.name ?? `${runId}-network`;
   const tempDir = mkdtempSync(path.join(os.tmpdir(), `${runId}-`));
   const proofPath = path.join(tempDir, 'ownership.json');
   const configPath = path.join(tempDir, 'config.test.json');
@@ -329,8 +334,9 @@ async function createEnvironment(tier, secure = false) {
     return cleanupPromise;
   }
 
-  /** @param {string} role @param {string} image @param {string[]} args @param {number[]} ports @param {string[]} [command] */
-  async function addContainer(role, image, args, ports, command = []) {
+  /** @param {string} role @param {string} image @param {string[]} args @param {number[]} ports @param {string[]} [command]
+   * @param {((id:string)=>void)} [attach] */
+  async function addContainer(role, image, args, ports, command = [], attach) {
     startupController.signal.throwIfAborted();
     if (!/^[a-z][a-z0-9-]*$/.test(role) || containers[role]) throw new Error('Invalid or duplicate fixture role');
     const resource = { id: '', name: `${runId}-${role}`, ports: /** @type {Record<string, number>} */ ({}) };
@@ -343,14 +349,13 @@ async function createEnvironment(tier, secure = false) {
     }
     resource.id = await startupDocker(
       [
-        'run',
-        '--detach',
+        ...(attach ? ['create', '--log-driver', 'none'] : ['run', '--detach']),
         '--name',
         resource.name,
         '--network',
-        networkName,
+        networkId,
         '--network-alias',
-        role,
+        lease && role === 'redis' ? runId + '-redis' : role,
         ...labels,
         '--label',
         `${ROLE_LABEL}=${role}`,
@@ -361,6 +366,18 @@ async function createEnvironment(tier, secure = false) {
       ],
       30_000,
     );
+    if (attach) {
+      attach(resource.id);
+      await waitFor(
+        async (signal) => {
+          const status = await docker(['inspect', '--format', '{{.State.Status}}', resource.id], 5000, signal);
+          if (status !== 'running') throw new Error('Attached process did not start');
+        },
+        'attached runtime',
+        15000,
+        startupController.signal,
+      );
+    }
     const inspected = /** @type {Array<{NetworkSettings: {Ports: Record<string, Array<{HostPort: string}>>}}> } */ (
       JSON.parse(await startupDocker(['inspect', '--type', 'container', resource.id]))
     );
@@ -395,7 +412,8 @@ async function createEnvironment(tier, secure = false) {
         ) {
           throw new Error(`Refusing to remove unowned resource ${resource.name}`);
         }
-        await docker(['rm', '--force', owned.Id], 20_000);
+        const material = owned.Config.Labels[ROLE_LABEL]?.startsWith('fixture-keys-');
+        await docker(['rm', '--force', ...(material ? ['--volumes'] : []), owned.Id], 20_000);
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         if (!/No such (?:container|object)/i.test(message)) failures.push(message);
@@ -461,14 +479,27 @@ async function createEnvironment(tier, secure = false) {
 
   try {
     await startupDocker(['version', '--format', '{{.Server.Version}}'], 15_000);
-    networkId = await allocateNetwork(
-      async (subnet) => {
-        networkRequested = true;
-        return startupDocker(['network', 'create', ...labels, ...(subnet ? ['--subnet', subnet] : []), networkName]);
-      },
-      subnetPolicy,
-      (message) => console.warn(`[${runId}] ${message}`),
-    );
+    if (lease) {
+      lease.signal.throwIfAborted();
+      const [network] = JSON.parse(await startupDocker(['network', 'inspect', lease.id]));
+      if (
+        network.Id !== lease.id ||
+        network.Name !== lease.name ||
+        network.Labels[OWNER_LABEL] !== OWNER ||
+        network.Labels[RUN_LABEL] !== lease.run ||
+        network.Labels[NONCE_LABEL] !== lease.ownerHash
+      )
+        throw new Error('Replacement network changed');
+      networkId = lease.id;
+    } else
+      networkId = await allocateNetwork(
+        async (subnet) => {
+          networkRequested = true;
+          return startupDocker(['network', 'create', ...labels, ...(subnet ? ['--subnet', subnet] : []), networkName]);
+        },
+        subnetPolicy,
+        (message) => console.warn(`[${runId}] ${message}`),
+      );
     const database = `m0_${suffix}`;
     const user = `m0_${suffix.slice(0, 12)}`;
     const password = randomBytes(24).toString('hex');
@@ -634,6 +665,23 @@ async function createEnvironment(tier, secure = false) {
     startupController.signal.throwIfAborted();
     finishStartup();
     return {
+      retireSource: async () => {
+        if (lease || !secure || tier !== 'docker-smoke') throw new Error('Invalid recovery source');
+        const verified = await withPostgres(dsn, startupController.signal, (client) =>
+          assertOwnedDatabase(client, dsn, proofPath),
+        );
+        if (verified.containerId !== postgres.id) throw new Error('Recovery source changed');
+        await startupDocker(['stop', '--time', '15', verified.containerId]);
+        const token = Object.freeze({
+          name: networkName,
+          id: networkId,
+          run: runId,
+          ownerHash: nonceHash(nonce),
+          signal: startupController.signal,
+        });
+        leases.add(token);
+        return token;
+      },
       runId,
       nonce,
       networkName,
@@ -672,7 +720,12 @@ async function createEnvironment(tier, secure = false) {
   }
 }
 
+/** @param {Lease} lease @param {(ctx:Awaited<ReturnType<typeof createEnvironment>>)=>Promise<void>} work */
+async function withReplacement(lease, work) {
+  return runWithContext(await createEnvironment('integration', true, lease), work);
+}
 module.exports = {
+  withReplacement,
   withEnvironment,
   createEnvironment,
   runWithContext,

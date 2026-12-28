@@ -1,5 +1,7 @@
 # Database upgrades and delivery recovery
 
+Before any database restore or failover with uncertain history, follow [closed recovery admission](recovery-drill.md). The delivery procedures below apply within that sequence. Preserve direct-mail template review, reconciliation and the manual handling of ambiguous outcomes.
+
 ## Fresh installations
 
 Give both applications the same PostgreSQL database, deployment-specific delivery keyring, CAPTCHA pepper and public pepper ID. Supply a dedicated lower-case CAPTCHA storage namespace and a bucket with versioning enabled. Store the keyring outside PostgreSQL. Production runs the [migration and bootstrap jobs](production-deployment.md) separately, before starting either application. The initial bootstrap installs roles, grants, administrator and templates in one transaction. Prepare CAPTCHA stock through the admin API before opening a login path that requires it.

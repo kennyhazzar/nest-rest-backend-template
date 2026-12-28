@@ -15,7 +15,7 @@ import {
   ResetPasswordResponse,
 } from '@libs/contracts/auth';
 
-export type AuthCallContext = Readonly<{ signal: AbortSignal; deadlineEpochMs: number }>;
+export type AuthCallContext = Readonly<{ signal: AbortSignal; deadlineEpochMs: number; requestId?: string }>;
 
 /**
  * Port for the auth-service capability (credential verification, token issuance/rotation,

@@ -1,7 +1,8 @@
 import Redis from 'ioredis';
-import { Injectable, OnModuleDestroy } from '@nestjs/common';
+import { Injectable, OnModuleDestroy, Optional } from '@nestjs/common';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
 import { ConfigService } from '@nestjs/config';
-import { redisConnection } from '@/options/redis-connection';
+import { closeRedis, redisConnection } from '@/options/redis-connection';
 import { CaptchaPoolPort, PopCaptchaAssetInput, PushCaptchaAssetInput } from '../../application/ports/captcha.ports';
 
 @Injectable()
@@ -9,22 +10,27 @@ export class RedisCaptchaPool extends CaptchaPoolPort implements OnModuleDestroy
   private readonly redis: Redis;
   private readonly prefix: string;
 
-  constructor(config: ConfigService) {
+  constructor(config: ConfigService, @Optional() lifecycle?: RuntimeLifecycle) {
     super();
     this.redis = new Redis({
       ...redisConnection(config, 'captcha'),
       enableOfflineQueue: false,
       maxRetriesPerRequest: 0,
       commandTimeout: 500,
+      connectTimeout: 1000,
+      disconnectTimeout: 250,
+      retryStrategy: (attempt) => (lifecycle?.signal.aborted ? null : Math.min(attempt * 100, 1000)),
     });
     this.redis.on('error', () => {
       /* Redis membership is advisory; reads fall back to PostgreSQL. */
     });
     this.prefix = config.get<string>('captcha.redisPrefix', 'captcha');
+    lifecycle?.onClose(() => closeRedis(this.redis));
+    lifecycle?.signal.addEventListener('abort', () => void closeRedis(this.redis), { once: true });
   }
 
-  onModuleDestroy(): void {
-    this.redis.disconnect();
+  onModuleDestroy(): Promise<void> {
+    return closeRedis(this.redis);
   }
 
   async pushAsset(input: PushCaptchaAssetInput): Promise<void> {

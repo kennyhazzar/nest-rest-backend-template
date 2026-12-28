@@ -4,6 +4,30 @@ const assert = require('node:assert/strict');
 const { assertOwnedDatabase, parseTestDsn } = require('./ownership.cjs');
 
 const policies = {
+  inspections: `ALTER ROLE :"snapshot" SET default_transaction_read_only = on;
+ALTER ROLE :"recovery" SET default_transaction_read_only = on;
+GRANT CONNECT ON DATABASE :"database" TO :"snapshot", :"recovery";
+GRANT USAGE ON SCHEMA public TO :"snapshot", :"recovery";
+GRANT USAGE ON SCHEMA drizzle TO :"recovery";
+GRANT SELECT (id, origin, purpose, cycle, state, "createdAt", "expiresAt", "terminalAt", "deadlineAt", "deletedAt")
+  ON public.mail TO :"snapshot";
+GRANT SELECT ("mailId", cycle, state, "nextCheckAt", "publishedAt", "leaseUntil", "reasonCode")
+  ON public.delivery_outbox TO :"snapshot";
+GRANT SELECT (id, "mailId", cycle, outcome, "finishedAt", "reasonCode") ON public.mail_attempt TO :"snapshot";
+GRANT SELECT ("mailRef", "expectedCycle", action, "decidedAt", "replacementMailRef")
+  ON public.mail_operator_action TO :"snapshot";
+GRANT SELECT (id, hash, created_at) ON drizzle.__drizzle_migrations TO :"recovery";
+GRANT SELECT (id, mode, "catalogVersion") ON public.template_seed_state TO :"recovery";
+GRANT SELECT ("keyId", "expiresAt") ON public.mail_payload TO :"recovery";
+GRANT SELECT ("requestKeyId") ON public.mail, public.mail_operator_action TO :"recovery";
+GRANT SELECT (namespace, "ownerId", "keyMarker", "versionMarker") ON public.captcha_gc_cursor TO :"recovery";
+GRANT SELECT (id, status, "defaultDifficulty") ON public.captcha_template TO :"recovery";
+GRANT SELECT (id, "templateId", state, "pepperId", version) ON public.captcha_config TO :"recovery";
+GRANT SELECT (enabled, "poolLowWatermark", "poolTargetSize") ON public.captcha_policy TO :"recovery";
+GRANT SELECT (id, "configId", "templateId", "identityVersion", "storageKey", "objectVersionId", "contentSHA256",
+  state, difficulty, "usedCount", "maxUses", "expiresAt") ON public.captcha_asset TO :"recovery";
+GRANT SELECT ("assetId", status, "expiresAt") ON public.captcha_challenge TO :"recovery";
+GRANT SELECT ("configId", state, "winnerAssetId") ON public.captcha_build_slot TO :"recovery";`,
   bounds: `REVOKE CREATE, TEMPORARY ON DATABASE :"database" FROM PUBLIC;
 REVOKE CREATE ON SCHEMA public, drizzle FROM PUBLIC;`,
   installer: `GRANT CONNECT ON DATABASE :"database" TO :"installer";
@@ -118,10 +142,10 @@ async function assertDenied(client, name, prohibited) {
   }
 }
 
-/** @param {import('pg').Client} client @param {string} operator */
-async function grantFixtureOperator(client, operator) {
+/** @param {import('pg').Client} client @param {string} operator @param {boolean} [additional] */
+async function grantFixtureOperator(client, operator, additional = false) {
   await assertOwnedDatabase(client, parseTestDsn());
-  await client.query('CREATE ROLE m3_delivery_operator NOLOGIN');
+  if (!additional) await client.query('CREATE ROLE m3_delivery_operator NOLOGIN');
   await grants(client, { operator }, ['inspect']);
   await assertDenied(client, operator, [
     'SELECT password FROM public."user" LIMIT 0',
@@ -171,4 +195,23 @@ async function applyFixtureGrants(client, logins) {
   ]);
 }
 
-module.exports = { grantBootstrap, applyFixtureGrants, grantFixtureOperator, policies };
+/** @param {import('pg').Client} client @param {{snapshot:string,recovery:string}} roles
+ * @param {boolean} [beforeMaintenance] A fresh cluster has not yet run grantBootstrap. */
+async function grantInspection(client, roles, beforeMaintenance = false) {
+  await assertOwnedDatabase(client, parseTestDsn());
+  assert.notEqual(roles.snapshot, roles.recovery);
+  if (beforeMaintenance) await grants(client, roles, ['bounds']);
+  await grants(client, roles, ['inspections']);
+  const forbidden = [
+    'CREATE TEMP TABLE m52_forbidden(id int)',
+    'UPDATE public.mail SET state=state WHERE false',
+    'SELECT "to" FROM public.mail LIMIT 0',
+    'SELECT ciphertext FROM public.mail_payload LIMIT 0',
+    'SELECT "actorId" FROM public.mail_operator_action LIMIT 0',
+    'SELECT password FROM public."user" LIMIT 0',
+  ];
+  await assertDenied(client, roles.snapshot, [...forbidden, 'SELECT "keyId" FROM public.mail_payload LIMIT 0']);
+  await assertDenied(client, roles.recovery, [...forbidden, 'SELECT state FROM public.mail LIMIT 0']);
+}
+
+module.exports = { grantBootstrap, applyFixtureGrants, grantFixtureOperator, grantInspection, policies };

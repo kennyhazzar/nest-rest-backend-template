@@ -1,8 +1,35 @@
 import type { ConfigService } from '@nestjs/config';
+import type Redis from 'ioredis';
 import type { RedisOptions } from 'ioredis';
 import { tlsOptions } from '@libs/common/tls-material.cjs';
 
 type RedisPurpose = 'worker' | 'publisher' | 'captcha' | 'purge' | 'quota';
+
+const closures = new WeakMap<Redis, Promise<void>>();
+
+/** Observe both the ioredis terminal event and the actual socket, including a half-open peer. */
+export function closeRedis(client: Redis): Promise<void> {
+  const pending = closures.get(client);
+  if (pending) return pending;
+  const socket = client.stream;
+  const closed = new Promise<void>((resolve) => {
+    if (!socket || ('closed' in socket && socket.closed)) resolve();
+    else socket.once('close', resolve);
+  });
+  const ended = new Promise<void>((resolve) => {
+    if (client.status === 'end') resolve();
+    else {
+      client.once('end', resolve);
+      // Disconnecting during backoff cancels the retry, but leaves queued commands
+      // unresolved. Interrupt the scheduled connect before it creates a new socket.
+      if (client.status === 'reconnecting') client.once('connecting', () => client.disconnect());
+      else client.disconnect();
+    }
+  });
+  const stopped = Promise.all([closed, ended]).then(() => undefined);
+  closures.set(client, stopped);
+  return stopped;
+}
 
 /** Transport settings only. Blocking workers and deadline-bound clients have distinct retry policies. */
 export function redisConnection(config: ConfigService, purpose: RedisPurpose): RedisOptions {

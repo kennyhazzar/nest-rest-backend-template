@@ -1,0 +1,15 @@
+role: inspect
+host:
+  environment: production
+database:
+  username: template_snapshot_reader
+  password: ${INSPECT_SNAPSHOT_PASSWORD:?required}
+  host: ${INSPECT_SNAPSHOT_HOST:?required}
+  port: ${INSPECT_SNAPSHOT_PORT:-5432}
+  ssl: true
+  db: ${INSPECT_SNAPSHOT_DB:?required}
+  caFile: /run/secrets/template/database-ca.crt
+inspection:
+  action: snapshot
+# Mount a fresh private tmpfs at /run/inspection for this invocation.
+# The directory must belong to UID 1000 with mode 0700.

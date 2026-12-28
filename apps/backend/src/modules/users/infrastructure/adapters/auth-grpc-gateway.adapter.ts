@@ -1,3 +1,6 @@
+import { randomUUID } from 'node:crypto';
+import { correlationId, elapsedMs, type Outcome, type RpcName } from '@libs/observability/events';
+import { recordEvent } from '@libs/observability/logger';
 import { BadRequestException, Inject, Injectable, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { ClientGrpc } from '@nestjs/microservices';
@@ -99,6 +102,7 @@ export class AuthGrpcGatewayAdapter extends AuthGatewayPort implements OnModuleI
 
   login(request: LoginRequest, context: AuthCallContext) {
     return this.invoke(
+      'Login',
       context,
       (metadata, options) => this.authService.login(request, metadata, options),
       (response) => {
@@ -132,6 +136,7 @@ export class AuthGrpcGatewayAdapter extends AuthGatewayPort implements OnModuleI
 
   refreshTokens(request: RefreshTokensRequest, context: AuthCallContext) {
     return this.invoke(
+      'RefreshTokens',
       context,
       (metadata, options) => this.authService.refreshTokens(request, metadata, options),
       (response) => {
@@ -154,15 +159,26 @@ export class AuthGrpcGatewayAdapter extends AuthGatewayPort implements OnModuleI
   }
 
   logout(request: LogoutRequest, context: AuthCallContext) {
-    return this.invoke(context, (metadata, options) => this.authService.logout(request, metadata, options), fields);
+    return this.invoke(
+      'Logout',
+      context,
+      (metadata, options) => this.authService.logout(request, metadata, options),
+      fields,
+    );
   }
 
   logoutAll(request: LogoutAllRequest, context: AuthCallContext) {
-    return this.invoke(context, (metadata, options) => this.authService.logoutAll(request, metadata, options), fields);
+    return this.invoke(
+      'LogoutAll',
+      context,
+      (metadata, options) => this.authService.logoutAll(request, metadata, options),
+      fields,
+    );
   }
 
   forgotPassword(request: ForgotPasswordRequest, context: AuthCallContext) {
     return this.invoke(
+      'ForgotPassword',
       context,
       (metadata, options) => this.authService.forgotPassword(request, metadata, options),
       (response) => fields(response, 'userId') && response.success && (empty(response.userId) || uuid(response.userId)),
@@ -171,6 +187,7 @@ export class AuthGrpcGatewayAdapter extends AuthGatewayPort implements OnModuleI
 
   resetPassword(request: ResetPasswordRequest, context: AuthCallContext) {
     return this.invoke(
+      'ResetPassword',
       context,
       (metadata, options) => this.authService.resetPassword(request, metadata, options),
       (response) =>
@@ -185,6 +202,7 @@ export class AuthGrpcGatewayAdapter extends AuthGatewayPort implements OnModuleI
 
   changePassword(request: ChangePasswordRequest, context: AuthCallContext) {
     return this.invoke(
+      'ChangePassword',
       context,
       (metadata, options) => this.authService.changePassword(request, metadata, options),
       (response) =>
@@ -237,12 +255,17 @@ export class AuthGrpcGatewayAdapter extends AuthGatewayPort implements OnModuleI
   }
 
   private async invoke<T extends { success: boolean }>(
+    rpc: RpcName,
     context: AuthCallContext,
     operation: (metadata: Metadata, options: { deadline: Date }) => Observable<T>,
     valid: (response: T) => boolean,
     rotation = false,
   ): Promise<T> {
     const { signal, deadlineEpochMs } = context;
+    const request_id = correlationId(context.requestId);
+    const call_id = randomUUID();
+    const started = performance.now();
+    let outcome: Outcome = 'transport_unavailable';
     let dispatched = false;
     try {
       const response = await firstValueFrom(
@@ -252,6 +275,8 @@ export class AuthGrpcGatewayAdapter extends AuthGatewayPort implements OnModuleI
             throw new Error('RPC_NOT_ADMITTED');
           const metadata = new Metadata();
           metadata.set(AUTH_RPC_METADATA_KEY, this.config.rpcSharedSecret);
+          metadata.set('x-request-id', request_id);
+          metadata.set('x-call-id', call_id);
           // Nest starts its unary call on subscribe and cancels it on unsubscribe. No retry or second budget.
           const call = operation(metadata, { deadline: new Date(deadlineEpochMs) });
           dispatched = true;
@@ -259,22 +284,43 @@ export class AuthGrpcGatewayAdapter extends AuthGatewayPort implements OnModuleI
         }).pipe(takeUntil(fromEvent(signal, 'abort'))),
         { defaultValue: null },
       );
+      outcome = 'invalid_reply';
       if (typeof response?.success !== 'boolean' || !Object.hasOwn(response, 'success') || !valid(response))
         throw new Error('RPC_INVALID_RESPONSE');
+      outcome = response.success ? 'success' : 'denied';
       return response;
     } catch (error: unknown) {
       const code = error && typeof error === 'object' && 'code' in error ? error.code : undefined;
+      if (signal.aborted || code === status.CANCELLED) outcome = 'cancelled';
+      else if (code === status.DEADLINE_EXCEEDED || deadlineEpochMs <= Date.now()) outcome = 'deadline';
+      else if (code === status.UNAUTHENTICATED || code === status.PERMISSION_DENIED) outcome = 'peer_rejected';
+      else if (code === status.INTERNAL) outcome = 'internal';
       if (
         code === status.INVALID_ARGUMENT &&
         error &&
         typeof error === 'object' &&
         'details' in error &&
         error.details === 'AUTH_RPC_INVALID_INPUT'
-      )
+      ) {
+        outcome = 'denied';
         throw new BadRequestException('user.auth.invalidInput');
-      if (rotation && dispatched && code !== status.UNAUTHENTICATED && code !== status.PERMISSION_DENIED)
+      }
+      if (rotation && dispatched && code !== status.UNAUTHENTICATED && code !== status.PERMISSION_DENIED) {
+        outcome = 'refresh_unknown';
         throw new ServiceUnavailableException('user.auth.refreshOutcomeUnknown');
+      }
       throw new ServiceUnavailableException('user.auth.dependencyUnavailable');
+    } finally {
+      recordEvent({
+        event: 'rpc_complete',
+        code: 'RPC_COMPLETE',
+        side: 'client',
+        request_id,
+        call_id,
+        rpc,
+        outcome,
+        duration_ms: elapsedMs(started),
+      });
     }
   }
 }

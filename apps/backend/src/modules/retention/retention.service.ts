@@ -1,4 +1,5 @@
-import { Inject, Injectable, Logger, OnModuleDestroy } from '@nestjs/common';
+import { Inject, Injectable, Logger, OnModuleDestroy, Optional } from '@nestjs/common';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
 import { ConfigService } from '@nestjs/config';
 import { Interval } from '@nestjs/schedule';
 import { sql, SQL } from 'drizzle-orm';
@@ -245,7 +246,11 @@ export class RetentionService implements OnModuleDestroy {
   constructor(
     @Inject(DRIZZLE_CONNECTION) private readonly db: NodePgDatabase<typeof schema>,
     config: ConfigService,
+    @Optional() private readonly lifecycle?: RuntimeLifecycle,
   ) {
+    lifecycle?.onDrain(() => {
+      this.stopped = true;
+    });
     const policy = resolveRetentionPolicy(config.get<unknown>('retention'));
     this.plans = [
       expirePending,
@@ -256,8 +261,8 @@ export class RetentionService implements OnModuleDestroy {
 
   @Interval(60_000)
   async sweep(): Promise<void> {
-    if (this.running || this.stopped) return;
-    this.running = this.runOnce();
+    if (this.running || this.stopped || this.lifecycle?.accepting === false) return;
+    this.running = this.lifecycle ? this.lifecycle.track('retention', () => this.runOnce()) : this.runOnce();
     try {
       await this.running;
     } finally {
@@ -274,7 +279,7 @@ export class RetentionService implements OnModuleDestroy {
         const count = await this.db.transaction(async (tx) => {
           await tx.execute(sql`SET LOCAL lock_timeout='1s'`);
           await tx.execute(sql`SET LOCAL statement_timeout='5s'`);
-          return this.plans[current](tx);
+          return this.stopped ? 0 : this.plans[current](tx);
         });
         if (count) this.logger.debug({ operation: 'retention_batch', step: current, count });
       } catch {

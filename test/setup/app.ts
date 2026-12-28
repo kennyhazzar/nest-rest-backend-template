@@ -2,6 +2,7 @@ import { Test } from '@nestjs/testing';
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import * as supertest from 'supertest';
 import { loadConfiguration } from '@libs/common/configuration';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
 import { ConfigService } from '@nestjs/config';
 import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
@@ -24,8 +25,9 @@ export async function getTestApp(): Promise<TestApp> {
   await assertTestDatabaseOwned();
   // Delay AppModule/config evaluation until the test infrastructure has been verified.
   const { AppModule } = await import('../../apps/backend/src/app.module');
+  const lifecycle = new RuntimeLifecycle();
   const module = await Test.createTestingModule({
-    imports: [AppModule.register(loadConfiguration('backend'))],
+    imports: [AppModule.register(loadConfiguration('backend'), lifecycle)],
   }).compile();
   const configService = module.get(ConfigService);
   const authConfiguration = resolveAuthConfiguration((key) => configService.get<unknown>(key));
@@ -38,7 +40,8 @@ export async function getTestApp(): Promise<TestApp> {
   );
   async function close(): Promise<void> {
     try {
-      await app.close();
+      const result = await lifecycle.stop(() => app.close());
+      if (result.failed) throw new Error('E2E_SHUTDOWN_FAILED');
     } finally {
       cached = null;
     }
@@ -55,6 +58,7 @@ export async function getTestApp(): Promise<TestApp> {
     await configureBackendApplication(app);
     await app.init();
     await app.getHttpAdapter().getInstance().ready();
+    lifecycle.serve();
   } catch (error) {
     await close();
     throw error;

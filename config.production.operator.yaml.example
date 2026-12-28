@@ -11,7 +11,13 @@ database:
 
 # Default profile for --check-templates. Provide M3_OPERATOR_DSN separately.
 operator:
-  serviceLogins: [template_backend, template_auth, template_migrator, template_installer]
+  serviceLogins:
+    - template_backend
+    - template_auth
+    - template_migrator
+    - template_installer
+    - template_restore_reader
+    - template_snapshot_reader
 
 # For a delivery decision, add only this section.
 # delivery:

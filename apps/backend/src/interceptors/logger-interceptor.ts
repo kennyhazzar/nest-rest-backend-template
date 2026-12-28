@@ -1,68 +1,51 @@
-import { CallHandler, ExecutionContext, Injectable, NestInterceptor } from '@nestjs/common';
-import { FastifyReply, FastifyRequest } from 'fastify';
-import { PinoLogger } from 'nestjs-pino';
-import { Observable, tap } from 'rxjs';
-import { httpLogPath } from '@/common/http-log-summary';
+import type { FastifyReply, FastifyRequest } from 'fastify';
+import { rememberRequest } from '@/common/http-log-summary';
+import { recordEvent } from '@libs/observability/logger';
+import { elapsedMs, isRoute, requestMethod, type Outcome } from '@libs/observability/events';
 
-@Injectable()
-export class LoggerInterceptor implements NestInterceptor {
-  private readonly logger = new PinoLogger({ pinoHttp: { level: 'debug' } });
-
-  intercept(context: ExecutionContext, next: CallHandler): Observable<any> {
-    return next.handle().pipe(tap((data) => this.log(context, data)));
-  }
-
-  private log(context: ExecutionContext, data: any) {
-    if (context.getType() !== 'http') {
-      return;
-    }
-
-    const req = context.switchToHttp().getRequest<FastifyRequest>();
-    const reply = context.switchToHttp().getResponse<FastifyReply>();
-
-    this.logger.debug({
-      requestId: req.id,
-      userId: req.userId,
-      roleId: req.roleId,
-      roleType: req.roleType,
-      language: req.language,
-      context: context.getClass().name ?? 'HTTP',
-      statusCode: reply.statusCode,
-      method: req.method,
-      url: httpLogPath(req.url),
-      responseSummary: summarizeResponse(data),
-      msg: 'HTTP request completed',
+/** Start before guards and parsers. Finish exactly once even when the response is abandoned. */
+export function observeHttp(request: FastifyRequest, reply: FastifyReply) {
+  const started = performance.now();
+  const route = request.routeOptions?.url;
+  const response = reply.raw;
+  rememberRequest(response, request.id);
+  reply.header('X-Request-Id', request.id);
+  let emitted = false;
+  const complete = (early?: Outcome) => {
+    if (emitted) return;
+    emitted = true;
+    response.off('finish', finish);
+    response.off('close', abort);
+    response.off('timeout', timeout);
+    request.raw.off('aborted', abort);
+    const status = early === 'cancelled' ? 499 : early === 'deadline' ? 504 : response.statusCode;
+    const outcome =
+      early ??
+      (status === 429
+        ? 'quota_blocked'
+        : status === 503
+          ? 'transport_unavailable'
+          : status >= 500
+            ? 'internal'
+            : status >= 400
+              ? 'denied'
+              : 'success');
+    recordEvent({
+      event: 'http_complete',
+      code: 'HTTP_COMPLETE',
+      request_id: request.id,
+      method: requestMethod(request.method),
+      route: isRoute(route) ? route : 'unmatched',
+      status,
+      outcome,
+      duration_ms: elapsedMs(started),
     });
-  }
-}
-
-function summarizeResponse(data: unknown): Record<string, unknown> {
-  if (Array.isArray(data)) {
-    return { type: 'array', length: data.length };
-  }
-
-  if (data && typeof data === 'object') {
-    return {
-      type: 'object',
-      keys: Object.keys(data as Record<string, unknown>).filter((key) => !isSensitiveKey(key)),
-    };
-  }
-
-  return { type: typeof data };
-}
-
-function isSensitiveKey(key: string): boolean {
-  return [
-    'accessToken',
-    'refreshToken',
-    'csrfToken',
-    'token',
-    'password',
-    'currentPassword',
-    'newPassword',
-    'captchaProof',
-    'proof',
-    'answer',
-    'tokenDigest',
-  ].includes(key);
+  };
+  const finish = () => complete();
+  const abort = () => complete('cancelled');
+  const timeout = () => complete('deadline');
+  response.once('finish', finish);
+  response.once('close', abort);
+  response.once('timeout', timeout);
+  request.raw.once('aborted', abort);
 }

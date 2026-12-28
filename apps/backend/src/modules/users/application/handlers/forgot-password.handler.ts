@@ -15,7 +15,7 @@ export class ForgotPasswordHandler implements ICommandHandler<ForgotPasswordComm
   ) {}
 
   async execute({ email, context }: ForgotPasswordCommand): Promise<{ success: boolean }> {
-    this.logger.log(`Password reset requested: email=${email}`);
+    this.logger.log('PASSWORD_RESET_REQUESTED');
     const result = await this.authGateway.forgotPassword({ email }, context);
 
     this.eventBus.publish(new PasswordResetRequestedEvent(email, result.userId || undefined));

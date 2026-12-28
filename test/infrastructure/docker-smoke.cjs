@@ -178,7 +178,10 @@ async function runDockerSmoke(options = {}) {
         for (const route of ['/api/v1/health/live', '/api/v1/health/ready', '/api/v1/health']) {
           const response = await request(base + route, { headers: { 'x-request-id': 'm0-smoke-id' } });
           assert.equal(response.status, 200, route);
-          assert.equal(response.headers.get('x-request-id'), 'm0-smoke-id');
+          assert.match(
+            response.headers.get('x-request-id') ?? '',
+            /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+          );
           assert(response.headers.has('x-content-type-options'));
         }
         operation = 'swagger';
@@ -271,6 +274,7 @@ async function runDockerSmoke(options = {}) {
         await inspectImage(backend);
         await inspectImage(auth);
         await require('./secure-smoke.cjs').secureSmoke(context, backend.id, auth.id);
+        await require('./operational-signals.cjs').verifyDelivery();
       },
       true,
     );

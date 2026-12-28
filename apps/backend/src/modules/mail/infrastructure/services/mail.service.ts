@@ -2,10 +2,12 @@ import {
   BeforeApplicationShutdown,
   Inject,
   Injectable,
-  Logger,
+  Optional,
   OnApplicationBootstrap,
   OnApplicationShutdown,
 } from '@nestjs/common';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
+import { workerSignal } from '@libs/observability/logger';
 import { ConfigService } from '@nestjs/config';
 import { MailQueuePublisher, type PublicationQueue } from '../mail-queue-publisher';
 import { performance } from 'node:perf_hooks';
@@ -18,7 +20,7 @@ import { Claim, MailDeliveryStore, Publication } from '../mail-delivery.store';
 
 @Injectable()
 export class MailService implements OnApplicationBootstrap, BeforeApplicationShutdown, OnApplicationShutdown {
-  private readonly logger = new Logger(MailService.name);
+  private stopping?: Promise<void>;
   private timer?: NodeJS.Timeout;
   private running?: Promise<void>;
   private closing = false;
@@ -31,13 +33,29 @@ export class MailService implements OnApplicationBootstrap, BeforeApplicationShu
     private readonly renderer: EmailTemplateRenderer,
     private readonly vault: PayloadVault,
     private readonly config: ConfigService,
-  ) {}
+    @Optional() private readonly lifecycle?: RuntimeLifecycle,
+  ) {
+    lifecycle?.onDrain(() => {
+      void this.stopAdmissions().catch(() => workerSignal('WORKER_UNAVAILABLE'));
+    });
+  }
+
+  private get accepting() {
+    return !this.closing && this.lifecycle?.accepting !== false && this.config.get('delivery.workersEnabled') !== false;
+  }
 
   async onApplicationBootstrap(): Promise<void> {
-    if (this.config.get('delivery.workersEnabled') === false) return;
+    if (this.closing || this.config.get('delivery.workersEnabled') === false) return;
     await this.checkKeyring();
+    if (this.lifecycle) this.lifecycle.onServing(() => this.start());
+    else this.start();
+  }
+
+  private start() {
+    if (!this.accepting || this.timer) return;
     this.timer = setInterval(() => this.kick(), 5000);
     this.timer.unref();
+    workerSignal('WORKER_ENABLED');
     this.kick();
   }
 
@@ -60,22 +78,31 @@ export class MailService implements OnApplicationBootstrap, BeforeApplicationShu
       throw new Error('delivery.keyring_check_unavailable');
     }
     const available = keys.every((id) => this.vault.hasKey(id));
-    if (!available) this.logger.error('DELIVERY_KEY_UNAVAILABLE');
+    if (!available) workerSignal('KEY_UNAVAILABLE');
     await this.setReady(available);
   }
 
   private kick(): void {
-    if (this.closing || this.running) return;
-    this.running = this.tick()
-      .catch(() => this.logger.error('DELIVERY_RECONCILE_UNAVAILABLE'))
+    if (!this.accepting || this.running) return;
+    const began = performance.now();
+    const run = () => this.tick();
+    this.running = (this.lifecycle ? this.lifecycle.track('mail.tick', run) : run())
+      .then(
+        () => workerSignal('TICK_COMPLETED', performance.now() - began),
+        () => workerSignal('TICK_FAILED', performance.now() - began),
+      )
       .finally(() => {
         this.running = undefined;
       });
   }
-  async beforeApplicationShutdown(): Promise<void> {
+  private stopAdmissions(): Promise<void> {
     this.closing = true;
     if (this.timer) clearInterval(this.timer);
-    await this.setReady(false);
+    return (this.stopping ??= this.setReady(false));
+  }
+
+  async beforeApplicationShutdown(): Promise<void> {
+    await this.stopAdmissions();
     await this.running;
   }
   async onApplicationShutdown(): Promise<void> {
@@ -83,11 +110,14 @@ export class MailService implements OnApplicationBootstrap, BeforeApplicationShu
   }
 
   async tick(): Promise<void> {
+    if (!this.accepting) return;
     await this.store.recoverAbandoned();
+    if (!this.accepting) return;
     await this.checkKeyring();
-    if (this.closing || this.config.get('delivery.workersEnabled') === false) return;
+    if (!this.accepting) return;
     // Publishing a reference and checking Redis do not require access to its encrypted payload.
     const work = await this.store.duePublications();
+    if (!this.accepting) return;
     const results = await Promise.allSettled(work.map((job) => this.publish(job)));
     if (results.some((result) => result.status === 'rejected')) throw new Error('delivery.publication_unavailable');
   }
@@ -106,6 +136,7 @@ export class MailService implements OnApplicationBootstrap, BeforeApplicationShu
         { jobId: id, attempts: 1, removeOnComplete: true, removeOnFail: { age: 3600, count: 1000 } },
       );
     } catch {
+      workerSignal('ENQUEUE_FAILED');
       await this.store.publicationResult(p, 'enqueue_error');
       return;
     }
@@ -113,20 +144,22 @@ export class MailService implements OnApplicationBootstrap, BeforeApplicationShu
   }
 
   async process(job: MailJob): Promise<void | 'defer'> {
-    if (!this.ready || this.closing || this.config.get('delivery.workersEnabled') === false) return 'defer';
+    if (!this.ready || !this.accepting) return 'defer';
     const claim = await this.store.claim(
       job,
-      (keyId) => this.ready && !this.closing && (keyId === null || this.vault.hasKey(keyId)),
+      (keyId) => this.ready && this.accepting && (keyId === null || this.vault.hasKey(keyId)),
     );
     if (claim === false) {
       await this.setReady(false);
       return 'defer';
     }
     if (!claim) return;
+    if (!this.accepting) return this.unsent(claim, 'preparing', 'shutdown');
     let prepared: Awaited<ReturnType<MailService['prepare']>>;
     try {
       prepared = await this.prepare(claim);
     } catch (error) {
+      if (!this.accepting) return this.unsent(claim, 'preparing', 'shutdown');
       const reason =
         error instanceof PayloadError || error instanceof EmailTemplateError ? error.code : 'prepare_unavailable';
       let state: Decision['state'] =
@@ -139,26 +172,44 @@ export class MailService implements OnApplicationBootstrap, BeforeApplicationShu
       await this.store.finish(claim, 'preparing', { state, reason });
       return;
     }
+    if (!this.accepting) return this.unsent(claim, 'preparing', 'shutdown');
     const timeout = this.config.get<number>('mailer.sendTimeoutMs') ?? 10_000;
     const start = performance.now();
     // An ambiguous commit response never grants permission to call the provider.
     if (!(await this.store.beginSend(claim, timeout, prepared.digest))) return;
-    if (this.closing || performance.now() - start >= timeout + 30_000) return;
+    if (!this.accepting) return this.unsent(claim, 'dispatching', 'shutdown');
+    // Count from before BEGIN. Reserve the entire send plus 5 s for the fenced result.
+    const required = timeout + 5000;
+    if (
+      performance.now() - start + required >= timeout + 30_000 ||
+      (this.lifecycle?.remaining() ?? Infinity) < required
+    )
+      return this.unsent(claim, 'dispatching', 'pre_send_budget');
+
+    // No yield between the ownership check and entering send. Even a synchronous
+    // throw from this point is ambiguous and can never enter the unsent path.
     let decision: Decision;
     try {
-      const result = await this.provider.send({
-        to: [{ address: claim.mail.to }],
-        subject: prepared.subject,
-        html: prepared.html,
-        correlationId: claim.mail.id,
-        templateIdentifier: claim.mail.templateKey ?? undefined,
-      });
+      const result = await this.provider.send(
+        {
+          to: [{ address: claim.mail.to }],
+          subject: prepared.subject,
+          html: prepared.html,
+          correlationId: claim.mail.id,
+          templateIdentifier: claim.mail.templateKey ?? undefined,
+        },
+        { signal: this.lifecycle?.signal },
+      );
       decision = classify(result, claim.mail.to);
     } catch {
       decision = { state: 'outcome_unknown', reason: 'provider_error' };
     }
     // A DB error here leaves dispatching for the deadline reconciler. Never resubmit SMTP.
     await this.store.finish(claim, 'dispatching', decision);
+  }
+
+  private async unsent(claim: Claim, phase: 'preparing' | 'dispatching', reason: 'shutdown' | 'pre_send_budget') {
+    await this.store.finish(claim, phase, { state: 'retry_wait', reason });
   }
 
   private async prepare(c: Claim): Promise<{ subject: string; html: string; digest?: string }> {

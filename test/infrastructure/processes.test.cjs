@@ -8,6 +8,48 @@ const os = require('node:os');
 const { withRequiredChild, runNode, stopChild, trackChild } = require('./processes.cjs');
 const { waitFor } = require('./readiness.cjs');
 const { runWithContext } = require('./environment.cjs');
+const { archivePipe } = require('./restore.cjs');
+
+test('archive timeout waits for close even if the child ignores termination', async () => {
+  const child = spawn(
+    process.execPath,
+    ['-e', "process.on('SIGTERM',()=>{});process.stdout.write('ready');setInterval(()=>{},1000)"],
+    { windowsHide: true },
+  );
+  let closed = false;
+  child.once('close', () => {
+    closed = true;
+  });
+  try {
+    await once(child.stdout, 'data', { signal: AbortSignal.timeout(5000) });
+    await assert.rejects(archivePipe(child, new AbortController().signal, undefined, 50), /DISPOSABLE_DUMP_FAILED/);
+    assert(closed);
+    if (process.platform !== 'win32') assert.equal(child.signalCode, 'SIGKILL');
+  } finally {
+    if (!closed) {
+      const done = once(child, 'close');
+      child.kill('SIGKILL');
+      await done;
+    }
+  }
+});
+
+for (const mode of ['abort', 'broken pipe']) {
+  test('restore waits for child close after ' + mode, async () => {
+    const processCode = mode === 'abort' ? 'setInterval(()=>{},1000)' : 'process.stdin.destroy();process.exit(2)';
+    const child = spawn(process.execPath, ['-e', processCode], { windowsHide: true });
+    let closed = false;
+    child.once('close', () => {
+      closed = true;
+    });
+    const controller = new AbortController();
+    const operation = archivePipe(child, controller.signal, Buffer.alloc(1024 * 1024));
+    if (mode === 'abort') controller.abort();
+    await assert.rejects(operation, /DISPOSABLE_RESTORE_FAILED/);
+    assert(closed);
+    assert.equal(getEventListeners(controller.signal, 'abort').length, 0);
+  });
+}
 
 const fixtureCode = [
   'process.on("message", value => { if (value === "exit") process.exit(23); });',

@@ -30,7 +30,7 @@ export abstract class CaptchaAssetStoragePort {
     storageKey: string,
     version?: string | null,
   ): Promise<{ stream: Readable; contentType?: string }>;
-  abstract remove(object: CaptchaObject): Promise<void>;
+  abstract remove(object: CaptchaObject, stillOwned?: () => Promise<boolean>): Promise<void>;
   abstract list(cursor: ObjectCursor): Promise<CaptchaObjectPage>;
 }
 

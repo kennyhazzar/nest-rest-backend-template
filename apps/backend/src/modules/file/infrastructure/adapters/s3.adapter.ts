@@ -1,6 +1,8 @@
-import { Readable } from 'node:stream';
+import { addAbortSignal, Readable } from 'node:stream';
+import { finished } from 'node:stream/promises';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
 import slugify from 'slugify';
-import { BadRequestException, Injectable, Logger, OnApplicationShutdown } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnApplicationShutdown, Optional } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectS3, S3 } from 'nestjs-s3';
 import {
@@ -47,18 +49,59 @@ slugify.extend({ Щ: 'SHCH' });
 export class FileAdapter implements OnApplicationShutdown {
   private readonly logger = new Logger(FileAdapter.name);
   private readonly bucket: string;
+  private destroyed = false;
   private readonly environment: string;
 
   constructor(
     private readonly configService: ConfigService,
     @InjectS3() public readonly s3: S3,
+    @Optional() private readonly lifecycle?: RuntimeLifecycle,
   ) {
+    lifecycle?.onForce(() => this.onApplicationShutdown());
     this.bucket = this.configService.getOrThrow<string>('s3.bucket');
     this.environment = this.configService.getOrThrow<string>('host.environment');
   }
 
   onApplicationShutdown(): void {
+    if (this.destroyed) return;
+    this.destroyed = true;
     this.s3.destroy();
+  }
+
+  private signal(local?: AbortSignal): AbortSignal | undefined {
+    const shutdown = this.lifecycle?.signal;
+    const signal = shutdown && local ? AbortSignal.any([shutdown, local]) : (shutdown ?? local);
+    signal?.throwIfAborted();
+    return signal;
+  }
+
+  private observe(stream: Readable, signal?: AbortSignal): Readable {
+    // Headers can arrive before a stalled body. The stream outlives send() and
+    // remains a shutdown participant until end, close or an observed error.
+    if (this.lifecycle) {
+      const completed = () => finished(stream, { cleanup: true, writable: false });
+      void this.lifecycle.track('s3.stream', completed).catch(() => stream.destroy());
+    }
+    if (signal) addAbortSignal(signal, stream);
+    return stream;
+  }
+
+  private get uploadClient(): S3 {
+    const lifecycle = this.lifecycle;
+    if (!lifecycle) return this.s3;
+    lifecycle.signal.throwIfAborted();
+    // Upload.abort() can settle done() before the SDK has finished the actual I/O.
+    // Forward cancellation and account for each public send() started by lib-storage.
+    return new Proxy(this.s3, {
+      get(target, key) {
+        if (key !== 'send') return Reflect.get(target, key, target);
+        return (command: Parameters<S3['send']>[0]) =>
+          lifecycle.track('s3.upload', async () => {
+            lifecycle.signal.throwIfAborted();
+            return target.send(command, { abortSignal: lifecycle.signal });
+          });
+      },
+    });
   }
 
   /**
@@ -99,12 +142,15 @@ export class FileAdapter implements OnApplicationShutdown {
     Key: string,
     options: Partial<UploadFileBody> = {},
   ): Promise<CompleteMultipartUploadCommandOutput> {
+    let source: Readable | undefined;
     try {
+      this.lifecycle?.signal.throwIfAborted();
+      source = this.observe(file.createReadStream(), this.lifecycle?.signal);
       const upload = new MultipartUpload({
-        client: this.s3,
+        client: this.uploadClient,
         params: {
           Bucket: this.bucket,
-          Body: file.createReadStream(),
+          Body: source,
           Key,
           ContentType: file.mimetype,
           Metadata: {
@@ -121,6 +167,8 @@ export class FileAdapter implements OnApplicationShutdown {
     } catch (error) {
       this.logger.error('s3.uploadFileFailed');
       throw error;
+    } finally {
+      source?.destroy();
     }
   }
 
@@ -136,7 +184,7 @@ export class FileAdapter implements OnApplicationShutdown {
   async uploadBuffer(buffer: Buffer, Key: string, contentType: string): Promise<CompleteMultipartUploadCommandOutput> {
     try {
       const upload = new MultipartUpload({
-        client: this.s3,
+        client: this.uploadClient,
         params: {
           Bucket: this.bucket,
           Body: buffer,
@@ -171,10 +219,10 @@ export class FileAdapter implements OnApplicationShutdown {
   ): Promise<CompleteMultipartUploadCommandOutput> {
     try {
       const upload = new MultipartUpload({
-        client: this.s3,
+        client: this.uploadClient,
         params: {
           Bucket: this.bucket,
-          Body: stream,
+          Body: this.observe(stream, this.lifecycle?.signal),
           Key,
           ContentType: contentType,
           Metadata: metadata,
@@ -186,6 +234,8 @@ export class FileAdapter implements OnApplicationShutdown {
     } catch (error) {
       this.logger.error('s3.uploadStreamFailed');
       throw error;
+    } finally {
+      stream.destroy();
     }
   }
 
@@ -204,6 +254,7 @@ export class FileAdapter implements OnApplicationShutdown {
         Key: path,
         VersionId,
       }),
+      { abortSignal: this.signal() },
     );
   }
 
@@ -214,14 +265,17 @@ export class FileAdapter implements OnApplicationShutdown {
    * @param VersionId Версия файла в S3
    */
   async download(path: string, VersionId?: string, abortSignal?: AbortSignal) {
-    return this.s3.send(
+    const signal = this.signal(abortSignal);
+    const response = await this.s3.send(
       new GetObjectCommand({
         Bucket: this.bucket,
         Key: path,
         VersionId,
       }),
-      { abortSignal },
+      { abortSignal: signal },
     );
+    if (response.Body instanceof Readable) this.observe(response.Body, signal);
+    return response;
   }
 
   /**
@@ -237,21 +291,21 @@ export class FileAdapter implements OnApplicationShutdown {
         Key: path,
         VersionId,
       }),
-      { abortSignal },
+      { abortSignal: this.signal(abortSignal) },
     );
   }
 
   async createObjectOnce(key: string, body: Buffer, contentType: string) {
     return this.s3.send(
       new PutObjectCommand({ Bucket: this.bucket, Key: key, Body: body, ContentType: contentType, IfNoneMatch: '*' }),
-      { abortSignal: AbortSignal.timeout(10_000) },
+      { abortSignal: this.signal(AbortSignal.timeout(10_000)) },
     );
   }
 
   async bucketVersioning() {
     return (
       await this.s3.send(new GetBucketVersioningCommand({ Bucket: this.bucket }), {
-        abortSignal: AbortSignal.timeout(10_000),
+        abortSignal: this.signal(AbortSignal.timeout(10_000)),
       })
     ).Status;
   }
@@ -265,7 +319,7 @@ export class FileAdapter implements OnApplicationShutdown {
         VersionIdMarker: versionMarker,
         MaxKeys: 100,
       }),
-      { abortSignal: AbortSignal.timeout(10_000) },
+      { abortSignal: this.signal(AbortSignal.timeout(10_000)) },
     );
   }
 

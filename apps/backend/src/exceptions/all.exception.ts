@@ -1,14 +1,12 @@
 import { FastifyReply, FastifyRequest } from 'fastify';
 import { BaseExceptionFilter } from '@nestjs/core';
 import { Catch, ArgumentsHost, HttpException, HttpServer, HttpStatus } from '@nestjs/common';
-import { PinoLogger } from 'nestjs-pino';
+import { isInstant } from '@libs/observability/events';
 import { I18nService } from '@/i18n';
-import { httpLogPath } from '@/common/http-log-summary';
+import { validationDetails } from '@/i18n/validation-exception.factory';
 
 @Catch()
 export class AllExceptionFilter extends BaseExceptionFilter<HttpException> {
-  private readonly logger = new PinoLogger({ pinoHttp: { level: 'debug' } });
-
   constructor(
     applicationRef: HttpServer,
     private readonly i18n?: I18nService,
@@ -39,60 +37,42 @@ export class AllExceptionFilter extends BaseExceptionFilter<HttpException> {
     }
 
     const exceptionResponse = exception instanceof HttpException ? exception.getResponse() : undefined;
-    const translationArgs =
-      typeof exceptionResponse === 'object' && exceptionResponse !== null && 'args' in exceptionResponse
-        ? ((exceptionResponse as { args?: Record<string, unknown> }).args ?? undefined)
-        : undefined;
-    const rawMessage =
-      exception instanceof HttpException
-        ? (() => {
-            const res = exceptionResponse;
-            if (typeof res === 'object' && res !== null && 'message' in res) {
-              const msg = (res as any).message;
-              return Array.isArray(msg) ? msg[0] : msg;
-            }
-            return exception.message;
-          })()
-        : (dbErrorResult?.safeMessage ?? 'common.server.internal');
-    const normalizedMessage = this.normalizeFrameworkMessage(rawMessage, status);
-    const language = request?.language ?? request?.headers?.['accept-language']?.toString();
-    const message = this.i18n?.translate(normalizedMessage, language, translationArgs) ?? normalizedMessage;
+    const source =
+      typeof exceptionResponse === 'string'
+        ? exceptionResponse
+        : exceptionResponse && 'message' in exceptionResponse
+          ? exceptionResponse.message
+          : undefined;
+    const errors = validationDetails(exception);
+    const fallback: Record<number, string> = {
+      401: 'common.auth.unauthorized',
+      403: 'common.auth.forbidden',
+      404: 'common.route.notFound',
+      503: 'common.server.unavailable',
+    };
     const messageKey =
-      typeof normalizedMessage === 'string' && this.i18n?.isTranslationKey(normalizedMessage)
-        ? normalizedMessage
-        : undefined;
-
-    try {
-      const payload = {
-        msg: this.getErrorCode(exception, status),
-        requestId: request?.id,
-        userId: request?.userId,
-        roleId: request?.roleId,
-        roleType: request?.roleType,
-        language,
-        context: 'HTTP',
-        statusCode: status,
-        method: request?.method,
-        url: httpLogPath(request?.url),
-        responseStatusCode: response?.statusCode,
-      };
-
-      if (status >= HttpStatus.INTERNAL_SERVER_ERROR) {
-        this.logger.error(payload);
-      } else {
-        this.logger.warn(payload);
-      }
-    } catch {
-      // ignore logging failure
+      errors?.[0]?.message ??
+      dbErrorResult?.safeMessage ??
+      (this.i18n?.hasTranslation(source)
+        ? source
+        : (fallback[status] ??
+          (status >= HttpStatus.INTERNAL_SERVER_ERROR ? 'common.server.internal' : 'common.request.bad')));
+    const message = this.i18n?.translateString(messageKey, request?.language, errors?.[0]?.args) ?? messageKey;
+    const details: Record<string, unknown> = { messageKey };
+    if (errors?.length) details.errors = errors;
+    if (exceptionResponse && typeof exceptionResponse === 'object') {
+      if ('requiresCaptcha' in exceptionResponse && typeof exceptionResponse.requiresCaptcha === 'boolean')
+        details.requiresCaptcha = exceptionResponse.requiresCaptcha;
+      if ('lockedUntil' in exceptionResponse && isInstant(exceptionResponse.lockedUntil))
+        details.lockedUntil = exceptionResponse.lockedUntil;
     }
-
     response
       .status(status)
       .send({
         error: {
           code: this.getErrorCode(exception, status),
           message,
-          details: this.buildDetails(exceptionResponse, messageKey),
+          details,
           request_id: request?.id ?? null,
         },
       })
@@ -129,46 +109,6 @@ export class AllExceptionFilter extends BaseExceptionFilter<HttpException> {
     };
 
     return statusMap[status] ?? 'INTERNAL_SERVER_ERROR';
-  }
-
-  private buildDetails(exceptionResponse: unknown, messageKey?: string): Record<string, unknown> {
-    const details: Record<string, unknown> = {};
-
-    if (messageKey) details.messageKey = messageKey;
-
-    if (typeof exceptionResponse !== 'object' || exceptionResponse === null) return details;
-
-    const res = exceptionResponse as Record<string, unknown>;
-
-    // Validation errors — message is an array of field error strings
-    if (Array.isArray(res.message) && res.message.length > 0) {
-      details.errors = res.message;
-    }
-
-    // Brute-force / lockout extras
-    if (typeof res.requiresCaptcha === 'boolean') details.requiresCaptcha = res.requiresCaptcha;
-    if (typeof res.lockedUntil === 'string') details.lockedUntil = res.lockedUntil;
-
-    return details;
-  }
-
-  private normalizeFrameworkMessage(message: unknown, status: HttpStatus): unknown {
-    if (Array.isArray(message)) {
-      return message.map((item) => this.normalizeFrameworkMessage(item, status));
-    }
-
-    if (typeof message !== 'string') return message;
-
-    if (message === 'Unauthorized') return 'common.auth.unauthorized';
-    if (message === 'Forbidden resource') return 'common.auth.forbidden';
-    if (message === 'Bad Request') return 'common.request.bad';
-    if (message === 'Internal server error') return 'common.server.internal';
-
-    if (status === HttpStatus.NOT_FOUND && /^Cannot\s+(GET|POST|PUT|PATCH|DELETE|OPTIONS|HEAD)\s+/i.test(message)) {
-      return 'common.route.notFound';
-    }
-
-    return message;
   }
 
   /**

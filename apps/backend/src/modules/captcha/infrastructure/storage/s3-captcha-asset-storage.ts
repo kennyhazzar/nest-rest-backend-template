@@ -1,6 +1,7 @@
 import { Readable } from 'node:stream';
 import { createHash } from 'node:crypto';
-import { Inject, Injectable } from '@nestjs/common';
+import { Inject, Injectable, Optional } from '@nestjs/common';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
 import { sql } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
@@ -31,11 +32,13 @@ export class S3CaptchaAssetStorage extends CaptchaAssetStoragePort {
     private readonly files: FileAdapter,
     private readonly settings: CaptchaSettings,
     @Inject(DRIZZLE_CONNECTION) private readonly db: NodePgDatabase<typeof schema>,
+    @Optional() private readonly lifecycle?: RuntimeLifecycle,
   ) {
     super();
     this.prefix = settings.namespace + '/captcha/v2/';
   }
   private async requireOwnership(): Promise<void> {
+    this.lifecycle?.signal.throwIfAborted();
     const pending = (this.ownership ??= this.bindNamespace());
     try {
       await pending;
@@ -119,6 +122,7 @@ export class S3CaptchaAssetStorage extends CaptchaAssetStoragePort {
     if (input.body.length > MAX_IMAGE_BYTES) throw new Error('captcha.storage.oversized');
     await this.requireOwnership();
     const versioned = await this.versioning();
+    this.lifecycle?.drainingSignal.throwIfAborted();
     const response = await this.files.createObjectOnce(input.key, input.body, input.contentType);
     if (versioned && (!response.VersionId || response.VersionId === 'null'))
       throw new Error('captcha.storage.versionUnconfirmed');
@@ -169,10 +173,13 @@ export class S3CaptchaAssetStorage extends CaptchaAssetStoragePort {
     if (!o.Body) throw new Error('captcha.storage.empty');
     return { stream: o.Body as Readable, contentType: o.ContentType };
   }
-  async remove(object: CaptchaObject): Promise<void> {
+  async remove(object: CaptchaObject, stillOwned?: () => Promise<boolean>): Promise<void> {
     this.requireOwnedKey(object.key);
     await this.requireOwnership();
     if (!object.version && (await this.versioning())) throw new Error('captcha.storage.versionRequired');
+    // Namespace binding and version checks involve I/O. Recheck the lease immediately before deletion.
+    if (stillOwned && !(await stillOwned())) throw new Error('captcha.storage.lostOwnership');
+    this.lifecycle?.drainingSignal.throwIfAborted();
     await this.files.delete(object.key, object.version ?? undefined, AbortSignal.timeout(10_000));
   }
   async list(cursor: ObjectCursor) {

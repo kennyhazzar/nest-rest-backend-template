@@ -1,7 +1,8 @@
 import { X509Certificate } from 'node:crypto';
 import { isIP } from 'node:net';
 import { DEFAULT_MIN_VERSION } from 'node:tls';
-import { credentials, ServerCredentials, type ChannelCredentials } from '@grpc/grpc-js';
+import { credentials, ServerCredentials, type ChannelCredentials, type Server } from '@grpc/grpc-js';
+import type { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
 import { caBundle, dnsHost, exactIdentity, keyPair } from '../../common/tls-material.cjs';
 import { AUTH_PACKAGE_NAME, resolveAuthProtoPath } from './constants';
 
@@ -111,7 +112,7 @@ export function authClientOptions(input: unknown, profile: unknown) {
   };
 }
 
-export function authServerOptions(snapshot: Settings) {
+export function authServerOptions(snapshot: Settings, lifecycle?: RuntimeLifecycle) {
   const profile = fields(snapshot.host).environment;
   const service = fields(fields(snapshot.grpc).authService);
   const required = production(profile);
@@ -128,6 +129,10 @@ export function authServerOptions(snapshot: Settings) {
   )
     invalid();
   const options = {
+    gracefulShutdown: true,
+    onLoadPackageDefinition(_definition: unknown, server: Server) {
+      lifecycle?.onForce(() => server.forceShutdown());
+    },
     package: AUTH_PACKAGE_NAME,
     protoPath: resolveAuthProtoPath(),
     url: (isIP(bindHost) === 6 ? '[' + bindHost + ']' : bindHost) + ':' + port,

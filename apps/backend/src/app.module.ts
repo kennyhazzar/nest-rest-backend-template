@@ -21,22 +21,27 @@ import { RetentionModule } from './modules/retention/retention.module';
 import { CaptchaModule } from './modules/captcha/captcha.module';
 import { I18nModule } from './i18n';
 import { CsrfGuard } from './guards/csrf.guard';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
+import { RuntimeLifecycleModule } from '@libs/common/runtime-lifecycle.module';
+import { isolatedConfig } from '@libs/common/configuration';
 
 @Module({
   imports: [
-    LoggerModule.forRootAsync({ useFactory: LoggerModuleOptions, inject: [ConfigService] }),
-
     I18nModule,
 
     DrizzleModule,
 
     CryptoModule,
 
-    BullModule.forRootAsync({ useFactory: BullmqModuleOptions, inject: [ConfigService] }),
+    BullModule.forRootAsync({
+      extraOptions: { manualRegistration: true },
+      useFactory: BullmqModuleOptions,
+      inject: [ConfigService, RuntimeLifecycle],
+    }),
 
     ScheduleModule.forRoot(),
 
-    ThrottlerModule.forRootAsync({ useFactory: ThrottlerOptions, inject: [ConfigService] }),
+    ThrottlerModule.forRootAsync({ useFactory: ThrottlerOptions, inject: [ConfigService, RuntimeLifecycle] }),
 
     UsersModule,
 
@@ -67,10 +72,14 @@ import { CsrfGuard } from './guards/csrf.guard';
   ],
 })
 export class AppModule {
-  static register(snapshot: Record<string, unknown>): DynamicModule {
+  static register(snapshot: Record<string, unknown>, lifecycle: RuntimeLifecycle): DynamicModule {
     return {
       module: AppModule,
       imports: [
+        RuntimeLifecycleModule.register(lifecycle),
+        ...(isolatedConfig(snapshot).get('host.environment') === 'production'
+          ? []
+          : [LoggerModule.forRootAsync({ useFactory: LoggerModuleOptions, inject: [ConfigService] })]),
         ConfigModule.forRoot({
           isGlobal: true,
           ignoreEnvFile: true,

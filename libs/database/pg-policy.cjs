@@ -58,8 +58,8 @@ function pgOptions(section, environment, purpose) {
     operator: { statement_timeout: 12000, query_timeout: 15000 },
     bootstrap: { statement_timeout: 15000, query_timeout: 20000 },
     preflight: { statement_timeout: 5000, query_timeout: 6000 },
-    backend: {},
-    'auth-service': production ? { lock_timeout: 1000, statement_timeout: 3000 } : {},
+    backend: { lock_timeout: 1000, statement_timeout: 5000, idle_in_transaction_session_timeout: 8000 },
+    'auth-service': { lock_timeout: 1000, statement_timeout: 3000, idle_in_transaction_session_timeout: 5000 },
   };
   return {
     host,
@@ -82,8 +82,9 @@ function pgOptions(section, environment, purpose) {
  * @param {{database:string,user:string,ssl:unknown}} expected
  * @param {boolean} restricted
  * @param {number} [remaining] Pool setup budget in ms, only for this query.
+ * @param {number} [leaseMs] Runtime checkout budget. Jobs keep their separate policy.
  */
-async function verifySession(client, expected, restricted, remaining) {
+async function verifySession(client, expected, restricted, remaining, leaseMs) {
   const text = `
     SELECT current_database() AS database, session_user AS actor,
       current_user = session_user AND r.rolcanlogin AND NOT pg_is_in_recovery()
@@ -99,7 +100,19 @@ async function verifySession(client, expected, restricted, remaining) {
         OR EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'm3_delivery_operator'
                     AND pg_has_role(oid, 'MEMBER')) AS privileged
     FROM pg_catalog.pg_roles r WHERE r.rolname = session_user`;
-  const { rows } = await client.query(remaining === undefined ? text : { text, query_timeout: remaining });
+  // transaction_timeout is a session termination policy introduced in PostgreSQL 17.
+  // Applying it only after version detection also keeps the initial handshake portable.
+  const sessionLimit = ` AND CASE WHEN current_setting('server_version_num')::integer >= 170000
+    THEN set_config('transaction_timeout', $1::text, false) IS NOT NULL ELSE true END`;
+  const { rows } = await client.query(
+    remaining === undefined
+      ? text
+      : {
+          text: leaseMs ? text + sessionLimit : text,
+          values: leaseMs ? [String(leaseMs)] : [],
+          query_timeout: remaining,
+        },
+  );
   const row = rows[0];
   if (
     rows.length !== 1 ||

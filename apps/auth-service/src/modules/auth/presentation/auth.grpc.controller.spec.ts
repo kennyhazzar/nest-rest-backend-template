@@ -4,7 +4,10 @@ import { Logger } from '@nestjs/common';
 import { CommandBus } from '@nestjs/cqrs';
 import { ConfigService } from '@nestjs/config';
 import { RpcException } from '@nestjs/microservices';
-import { AUTH_RPC_METADATA_KEY } from '@libs/contracts/auth';
+import { AUTH_RPC_METADATA_KEY, LoginFailureReason } from '@libs/contracts/auth';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
+import { isUuid } from '@libs/observability/events';
+import * as telemetry from '@libs/observability/logger';
 import { authTestConfiguration } from '../../../../../../test/unit/auth-core.fixture';
 import { AuthGrpcController, authOperationFailureCode } from './auth.grpc.controller';
 
@@ -17,9 +20,60 @@ describe('Authenticated, validated and normalized auth RPC boundary', () => {
     const metadata = new Metadata();
     metadata.set(AUTH_RPC_METADATA_KEY, config.getOrThrow<string>('grpc.authService.sharedSecret'));
     const call = { cancelled: false, getDeadline: () => Date.now() + 5000, getAuthContext: () => ({}) };
-    return { controller, commands, metadata, call };
+    return { controller, commands, metadata, call, config };
   }
   const login = { email: 'unit@example.test', password: 'unit-password', requestIp: '', userAgent: '' };
+
+  it('uses single trusted correlation IDs only after authenticating the caller', async () => {
+    const f = fixture();
+    const events = jest.spyOn(telemetry, 'recordEvent');
+    const requestId = randomUUID();
+    const callId = randomUUID();
+    f.metadata.set('x-request-id', requestId);
+    f.metadata.set('x-call-id', callId);
+    const denied = f.metadata.clone();
+    denied.remove(AUTH_RPC_METADATA_KEY);
+    const get = jest.spyOn(denied, 'get');
+    await expect(f.controller.login(login, denied, f.call)).rejects.toBeInstanceOf(RpcException);
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledWith(AUTH_RPC_METADATA_KEY);
+    await f.controller.login(login, f.metadata, f.call);
+    f.metadata.add('x-request-id', requestId);
+    f.metadata.set('x-call-id', 'malformed');
+    await f.controller.login(login, f.metadata, f.call);
+    const records = events.mock.calls.map(([event]) => event).filter((event) => event.event === 'rpc_complete');
+    expect(records[1]).toMatchObject({ side: 'server', request_id: requestId, call_id: callId, outcome: 'success' });
+    expect(records[0].outcome).toBe('peer_rejected');
+    for (const entry of [records[0], records[2]]) {
+      expect(entry.request_id).not.toBe(requestId);
+      expect(entry.call_id).not.toBe(callId);
+      expect(isUuid(entry.request_id) && isUuid(entry.call_id)).toBe(true);
+    }
+  });
+
+  it('tracks accepted work to completion and refuses calls after drain', async () => {
+    const f = fixture();
+    const lifecycle = new RuntimeLifecycle();
+    lifecycle.serve();
+    const events = jest.spyOn(telemetry, 'recordEvent');
+    const commands = {
+      execute: jest.fn(async () => {
+        expect(lifecycle.activeCount).toBe(1);
+        return { success: false, failureReason: LoginFailureReason.ACCOUNT_LOCKED };
+      }),
+    };
+    const controller = new AuthGrpcController(commands as unknown as CommandBus, f.config, lifecycle);
+    await controller.login(login, f.metadata, f.call);
+    expect(lifecycle.activeCount).toBe(0);
+    expect(events).toHaveBeenCalledWith(
+      expect.objectContaining({ code: 'ACCOUNT_LOCKED', rpc: 'Login', outcome: 'denied' }),
+    );
+    await lifecycle.stop(() => {});
+    await expect(controller.login(login, f.metadata, f.call)).rejects.toMatchObject({
+      error: { code: status.UNAVAILABLE },
+    });
+    expect(commands.execute).toHaveBeenCalledTimes(1);
+  });
 
   it('rejects callers without metadata before executing authentication work', async () => {
     const f = fixture();

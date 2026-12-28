@@ -1,3 +1,4 @@
+import { unreadNotification } from '@libs/database/delivery-predicates';
 import { recordNotification, type NotificationInput } from '@libs/delivery/intent';
 import { mail } from '@libs/database/delivery.schema';
 import { Inject, Injectable } from '@nestjs/common';
@@ -108,15 +109,7 @@ export class NotificationRepositoryDrizzle extends NotificationRepository {
     const [{ value }] = await this.db
       .select({ value: count() })
       .from(notification)
-      .where(
-        and(
-          eq(notification.userId, userId),
-          eq(notification.channel, NotificationChannel.IN_APP),
-          eq(notification.state, 'visible'),
-          eq(notification.isRead, false),
-          isNull(notification.deletedAt),
-        ),
-      );
+      .where(and(eq(notification.userId, userId), unreadNotification()));
     return value;
   }
 

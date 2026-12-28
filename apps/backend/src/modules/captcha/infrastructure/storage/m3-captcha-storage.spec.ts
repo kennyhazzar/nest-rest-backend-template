@@ -49,6 +49,17 @@ function fixture() {
   return { body, db, files, items, storage, key, put };
 }
 describe('CAPTCHA object namespace and immutable identity', () => {
+  it('rechecks authority after storage preflight and leaves an object untouched after losing the lease', async () => {
+    const f = fixture();
+    const receipt = await f.put();
+    const stillOwned = jest.fn().mockResolvedValue(false);
+    await expect(f.storage.remove({ key: f.key, version: receipt.version }, stillOwned)).rejects.toThrow(
+      'captcha.storage.lostOwnership',
+    );
+    expect(stillOwned).toHaveBeenCalledTimes(1);
+    expect(f.files.delete).not.toHaveBeenCalled();
+    expect(f.items.has(f.key)).toBe(true);
+  });
   it('creates only once, verifies streamed bytes, and pins reads and deletion to the recovered version', async () => {
     const f = fixture(),
       receipt = await f.put();

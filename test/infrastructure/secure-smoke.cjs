@@ -90,8 +90,8 @@ async function invalidInstallation(ctx, reason, probe) {
   });
 }
 
-/** @param {Context} ctx @param {string} backend @param {import('pg').Client} control */
-async function provision(ctx, backend, control) {
+/** @param {Context} ctx @param {string} backend @param {import('pg').Client} control @param {{archive:Buffer,operator:string,authorize:()=>Promise<void>}} [restore] */
+async function provision(ctx, backend, control, restore) {
   const { docker } = ctx;
   assert(ctx.pgTLS);
   const caFile = ctx.pgTLS.caFile;
@@ -102,7 +102,7 @@ async function provision(ctx, backend, control) {
     auth: 'auth_' + id,
     installer: 'installer_' + id,
     migrator: 'migrator_' + id,
-    operator: 'operator_' + id,
+    operator: restore?.operator ?? 'operator_' + id,
   };
   const passwords = { backend: secret(), auth: secret(), installer: secret(), migrator: secret(), operator: secret() };
   const database = ctx.dsn.database;
@@ -176,12 +176,18 @@ async function provision(ctx, backend, control) {
       assert(check.rows[0].empty);
     }
   }
-  await job('wrong-proof', 'migrator', 'wrong-owner');
-  await job('wrong-ca', 'migrator', 'wrong-ca');
+  if (restore) {
+    await require('./restore.cjs').transfer(ctx, 'restore', restore.archive, logins.migrator);
+    await assertOwnedDatabase(control, ctx.dsn, ctx.proofPath);
+    await restore.authorize();
+  } else {
+    await job('wrong-proof', 'migrator', 'wrong-owner');
+    await job('wrong-ca', 'migrator', 'wrong-ca');
+  }
   await job('migration', 'migrator', 'ok');
   await job('same-migration', 'migrator', 'ok');
   await grantBootstrap(control, logins.installer);
-  await job('install', 'installer', 'ok', true);
+  if (!restore) await job('install', 'installer', 'ok', true);
   await job('reconcile', 'installer', 'ok');
   await applyFixtureGrants(control, logins);
   for (const grant of [
@@ -210,7 +216,7 @@ async function provision(ctx, backend, control) {
     ['node', dist + 'src/modules/mail/infrastructure/operator-cli.js', '--check-templates'],
   );
   assert.equal(await docker(['wait', check.id], 45000), '0', 'personal operator template preflight');
-  return { backend: db('backend'), auth: db('auth') };
+  return { backend: db('backend'), auth: db('auth'), operator: db('operator') };
 }
 
 /** Validate all commands under the actual production auth grants, before enabling any worker.
@@ -393,5 +399,12 @@ async function secureSmoke(ctx, backend, auth) {
   console.log(
     'Production smoke PASS: owned TLS migration and seed, restricted runtime roles, mTLS, isolated quota on two replicas, SMTP and versioned S3',
   );
+  for (const name of ['api-1', 'api-2', 'peer', 'auth-service']) {
+    const id = ctx.containers[name].id;
+    await ctx.docker(['stop', '--time', '30', id], 35000);
+    if (name !== 'peer') assert.equal(await ctx.docker(['wait', id]), '0', 'Orderly stop ' + name);
+  }
+  await ctx.docker(['start', svc.quota.id]);
+  await require('./production-drill.cjs').productionDrill(ctx, { api, server, backend, auth, svc, provision, db });
 }
-module.exports = { secureSmoke };
+module.exports = { secureSmoke, provision };

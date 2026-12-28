@@ -13,6 +13,8 @@ Set `APP_PROFILE=production`, `NODE_ENV=production` and an absolute `CONFIG_FILE
 | [Auth](../config.production.auth.yaml.example) | `node dist/apps/auth-service/apps/auth-service/src/main.js` | Auth login, server chain and key, caller CA and exact client DNS name, shared auth and delivery settings |
 | [Backend](../config.production.yaml.example) | `node dist/apps/backend/apps/backend/src/main.js` | Backend login, client chain and key, server CA, auth DNS, scoped queue, quota, cache, storage and relay access |
 | [Operator](../config.production.operator.yaml.example) | `node dist/apps/backend/apps/backend/src/modules/mail/infrastructure/operator-cli.js --check-templates` | Verified database endpoint, service login exclusions and personal M3_OPERATOR_DSN. Use an action-specific profile for a decision or purge |
+| [Snapshot reader](../config.production.inspect-snapshot.yaml.example) | `node dist/apps/backend/apps/backend/src/operations/inspect-cli.js snapshot` | Read-only aggregate monitoring with a separate database identity |
+| [Recovery reader](../config.production.inspect-recovery.yaml.example) | `node dist/apps/backend/apps/backend/src/operations/inspect-cli.js verify-restore` | Closed recovery checks against PostgreSQL and exact object versions with dedicated read access |
 
 Run release jobs and the operator from the same immutable backend image ID that passed your checks. Use the same auth image ID tested with it. Both applications need matching JWT signing configuration, cookie and CSRF policy, trusted origins, RPC secret, delivery keyring, CAPTCHA pepper ID, pepper and namespace. The auth role has no Redis, S3, SMTP, admin or backend field-encryption credentials. Keep diagnostics and build systems outside all trust domains.
 
@@ -38,9 +40,11 @@ Run release jobs and the operator from the same immutable backend image ID that 
 - A lost job acknowledgement requires a history and seed-state check under the release lock. Re-run only the appropriate job with the corresponding rights. A personal operator can reconcile delivery outcomes independently. An unknown refresh outcome requires a fresh sign-in.
 - With compatible data, return to a previously verified protected image/configuration pair behind closed access. During the first transition the previous plaintext release cannot meet the new contract. Keep traffic closed and repair forward. Never bypass certificate verification, allow mixed RPC protocols, disable quotas or restore a database in isolation. Follow the [restore and nonce procedure](data-recovery.md) for a rollback involving data.
 
-## Worker shutdown
+## Shutdown and recovery
 
-Stop new admissions and drain delivery before sending SIGTERM. Give the supervisor a finite termination grace period sized for the configured SMTP budget and active jobs. A Redis socket can remain open without returning a reply. In that case BullMQ may still be waiting when the grace period expires. Alert on forced termination, restore broker connectivity, inspect leases and reconcile from PostgreSQL before resuming. Never automatically resubmit a message with an unknown or partial SMTP outcome. Test this procedure on the target supervisor and verify the actual command allowlist of every Redis account, including Lua commands. The disposable fixture checks key isolation and SELECT handling, and does not define a production ACL.
+Follow [service operations](operations.md) to close admission, size the supervisor grace period and observe settlement. Test with both workers and the installed supervisor. Alert on forced termination, restore broker connectivity, inspect leases and reconcile from PostgreSQL before resuming. Never automatically resubmit a message with an unknown or partial SMTP outcome. Verify each Redis ACL, including Lua commands. The disposable fixture checks key isolation and SELECT handling.
+
+Monitor [operational signals](operational-signals.md) with a receiver outside the two services. For restore or uncertain history, apply [the recovery sequence](recovery-drill.md) before reopening traffic or workers. A clean inspector exit alone cannot establish continuity.
 
 ## Decisions
 

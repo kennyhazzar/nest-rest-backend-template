@@ -148,7 +148,7 @@ async function checkRedis(context, config, wrongCa) {
         await assert.rejects(take(), (e) => !!e && typeof e === 'object' && 'status' in e && e.status === 503);
       }
     } finally {
-      storage.onApplicationShutdown();
+      await storage.onApplicationShutdown();
     }
   }
   const publisher = new MailQueuePublisher(config);

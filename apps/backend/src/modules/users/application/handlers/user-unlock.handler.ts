@@ -24,7 +24,7 @@ export class UserUnlockHandler implements ICommandHandler<UserUnlockCommand> {
       lockedUntil: null,
     });
 
-    this.logger.log(`User unlocked: userId=${userId} email=${user.email}`);
+    this.logger.log('USER_UNLOCKED');
     return { success: true };
   }
 }

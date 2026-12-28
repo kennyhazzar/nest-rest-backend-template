@@ -129,6 +129,41 @@ GRANT USAGE ON SEQUENCE public.mail_payload_nonce_seq TO :"operator";
 
 Verify the full actor identity on the same connection. The CLI also repeats its membership check inside the decision transaction. An unknown result after commit must be resolved using the original request ID. Never manufacture an automatic second submission after an ambiguous SMTP result.
 
+## Inspection logins
+
+Provision distinct named PostgreSQL 17 logins for [snapshot](../config.production.inspect-snapshot.yaml.example) and [verify-restore](../config.production.inspect-recovery.yaml.example). Bind the psql variables `snapshot` and `recovery` to those names. Both logins are nonadministrative and have no memberships, ownership or grant options. Include them in the operator profile's service exclusions. Keep recovery temporary. Provide it only to the recovery job after the restore owner has finished. The snapshot login is dedicated to the external scheduler.
+
+On the dedicated database first apply the PUBLIC restrictions above, including the revocation of TEMPORARY. Check reachable roles and effective privileges, including default privileges and grants via PUBLIC. Remove access to user-defined executable routines and extra columns. An extension that exposes such routines requires a separate privileges review before using this procedure. The read-only default provides a second safeguard. A login can change its own session default.
+
+```sql
+ALTER ROLE :"snapshot" SET default_transaction_read_only = on;
+ALTER ROLE :"recovery" SET default_transaction_read_only = on;
+GRANT CONNECT ON DATABASE :"database" TO :"snapshot", :"recovery";
+GRANT USAGE ON SCHEMA public TO :"snapshot", :"recovery";
+GRANT USAGE ON SCHEMA drizzle TO :"recovery";
+GRANT SELECT (id, origin, purpose, cycle, state, "createdAt", "expiresAt", "terminalAt", "deadlineAt", "deletedAt")
+  ON public.mail TO :"snapshot";
+GRANT SELECT ("mailId", cycle, state, "nextCheckAt", "publishedAt", "leaseUntil", "reasonCode")
+  ON public.delivery_outbox TO :"snapshot";
+GRANT SELECT (id, "mailId", cycle, outcome, "finishedAt", "reasonCode") ON public.mail_attempt TO :"snapshot";
+GRANT SELECT ("mailRef", "expectedCycle", action, "decidedAt", "replacementMailRef")
+  ON public.mail_operator_action TO :"snapshot";
+GRANT SELECT (id, hash, created_at) ON drizzle.__drizzle_migrations TO :"recovery";
+GRANT SELECT (id, mode, "catalogVersion") ON public.template_seed_state TO :"recovery";
+GRANT SELECT ("keyId", "expiresAt") ON public.mail_payload TO :"recovery";
+GRANT SELECT ("requestKeyId") ON public.mail, public.mail_operator_action TO :"recovery";
+GRANT SELECT (namespace, "ownerId", "keyMarker", "versionMarker") ON public.captcha_gc_cursor TO :"recovery";
+GRANT SELECT (id, status, "defaultDifficulty") ON public.captcha_template TO :"recovery";
+GRANT SELECT (id, "templateId", state, "pepperId", version) ON public.captcha_config TO :"recovery";
+GRANT SELECT (enabled, "poolLowWatermark", "poolTargetSize") ON public.captcha_policy TO :"recovery";
+GRANT SELECT (id, "configId", "templateId", "identityVersion", "storageKey", "objectVersionId", "contentSHA256",
+  state, difficulty, "usedCount", "maxUses", "expiresAt") ON public.captcha_asset TO :"recovery";
+GRANT SELECT ("assetId", status, "expiresAt") ON public.captcha_challenge TO :"recovery";
+GRANT SELECT ("configId", state, "winnerAssetId") ON public.captcha_build_slot TO :"recovery";
+```
+
+Connect through a fresh verified TLS session for each invocation. The CLI checks the primary, actor, database, read-only settings and effective rights inside repeatable-read transactions before reading data. Verify denied writes, cross-role reads and access to message bodies or credentials on a disposable target. Revoke the temporary grants, close sessions and remove the temporary login and credentials when the operation ends. Never issue an application login to either job.
+
 ## Acceptance
 
 1. Check `session_user = current_user` and `current_database()` on each real connection. Confirm `ssl` for `pg_backend_pid()` in `pg_catalog.pg_stat_ssl`. Test wrong SAN, unknown CA, expired certificates and absence of TLS on an isolated installation.

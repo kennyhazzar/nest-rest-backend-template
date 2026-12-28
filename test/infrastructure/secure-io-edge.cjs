@@ -192,7 +192,10 @@ async function runEdgeChecks(context, urls, stopQuota, restartFirst) {
     assert(!blocked.headers['access-control-allow-origin'] && !blocked.headers['set-cookie']);
     const bootstrap = await request('GET', auth + 'csrf', { 'x-request-id': 'edge-probe' });
     assert.equal(bootstrap.status, 200);
-    assert.equal(bootstrap.headers['x-request-id'], 'edge-probe');
+    assert.match(
+      String(bootstrap.headers['x-request-id']),
+      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/,
+    );
     assert.match(String(bootstrap.headers['access-control-expose-headers']), /retry-after/i);
     assert.match(String(bootstrap.headers['access-control-expose-headers']), /x-request-id/i);
     const preauth = collect(bootstrap);

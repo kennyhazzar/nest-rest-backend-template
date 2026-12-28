@@ -1,4 +1,6 @@
-import { Inject } from '@nestjs/common';
+import { Inject, Optional } from '@nestjs/common';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
+import { queuedMail, unreadNotification } from '@libs/database/delivery-predicates';
 import { CommandHandler, ICommandHandler, IQueryHandler, QueryHandler } from '@nestjs/cqrs';
 import { and, count, eq, isNull, SQL } from 'drizzle-orm';
 import { NodePgDatabase } from 'drizzle-orm/node-postgres';
@@ -23,14 +25,8 @@ export class DashboardHandler implements IQueryHandler<DashboardQuery> {
           .from(schema.user)
           .where(and(isNull(schema.user.deletedAt), eq(schema.user.blocked, false))),
         this.db.select({ totalRoles: count() }).from(schema.userRole).where(isNull(schema.userRole.deletedAt)),
-        this.db
-          .select({ unreadNotifications: count() })
-          .from(schema.notification)
-          .where(and(isNull(schema.notification.deletedAt), eq(schema.notification.isRead, false))),
-        this.db
-          .select({ queuedMails: count() })
-          .from(schema.mail)
-          .where(and(isNull(schema.mail.deletedAt), eq(schema.mail.status, 'pending'))),
+        this.db.select({ unreadNotifications: count() }).from(schema.notification).where(unreadNotification()),
+        this.db.select({ queuedMails: count() }).from(schema.mail).where(queuedMail()),
       ]);
 
     return {
@@ -95,17 +91,23 @@ export class SystemSettingUpdateHandler implements ICommandHandler<SystemSetting
 
 @CommandHandler(WriteAccessLogCommand)
 export class WriteAccessLogHandler implements ICommandHandler<WriteAccessLogCommand> {
-  constructor(@Inject(DRIZZLE_CONNECTION) private readonly db: NodePgDatabase<typeof schema>) {}
+  constructor(
+    @Inject(DRIZZLE_CONNECTION) private readonly db: NodePgDatabase<typeof schema>,
+    @Optional() private readonly lifecycle?: RuntimeLifecycle,
+  ) {}
 
   async execute({ action, payload }: WriteAccessLogCommand): Promise<void> {
-    await this.db.insert(schema.accessLog).values({
-      action,
-      userId: payload.userId,
-      email: payload.email,
-      ipAddress: payload.ipAddress,
-      userAgent: payload.userAgent,
-      details: payload.details ? JSON.stringify(payload.details) : undefined,
-    });
+    const write = async () => {
+      await this.db.insert(schema.accessLog).values({
+        action,
+        userId: payload.userId,
+        email: payload.email,
+        ipAddress: payload.ipAddress,
+        userAgent: payload.userAgent,
+        details: payload.details ? JSON.stringify(payload.details) : undefined,
+      });
+    };
+    await (this.lifecycle ? this.lifecycle.track('audit', write) : write());
   }
 }
 

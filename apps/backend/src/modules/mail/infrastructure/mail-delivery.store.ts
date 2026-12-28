@@ -3,6 +3,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { and, eq, gt, inArray, isNull, lte, or, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
+import { recordDeliveryDecision } from '@libs/database/runtime-pool';
 import { user, passwordResetToken, userRole, magicLinkToken } from '@libs/database/users.schema';
 import {
   mail,
@@ -264,6 +265,10 @@ export class MailDeliveryStore {
   }
 
   async publicationResult(p: Publication, outcome: 'ack' | 'enqueue_error' | 'missing'): Promise<void> {
+    return recordDeliveryDecision(this.db, () => this.writePublicationResult(p, outcome));
+  }
+
+  private async writePublicationResult(p: Publication, outcome: 'ack' | 'enqueue_error' | 'missing'): Promise<void> {
     const current = and(eq(deliveryOutbox.id, p.eventId), eq(deliveryOutbox.generation, p.generation));
     if (p.kind === 'inspect') {
       if (outcome === 'missing')
@@ -397,7 +402,7 @@ export class MailDeliveryStore {
         .update(mail)
         .set({ state: 'dispatching', deadlineAt: new Date(g.now.getTime() + timeoutMs + 30_000) })
         .where(eq(mail.id, m.id));
-      await tx
+      const attempt = await tx
         .update(mailAttempt)
         .set({ dispatchStartedAt: g.now })
         .where(
@@ -407,26 +412,34 @@ export class MailDeliveryStore {
             eq(mailAttempt.workerIncarnation, claim.owner),
             isNull(mailAttempt.finishedAt),
           ),
-        );
+        )
+        .returning({ id: mailAttempt.id });
+      if (attempt.length !== 1) throw new Error('delivery.invalid_attempt');
       return true;
     });
   }
 
-  async finish(claim: Claim, phase: 'preparing' | 'dispatching', decision: Decision): Promise<void> {
-    await this.db.transaction(async (tx) => {
-      const [m] = await tx.select().from(mail).where(eq(mail.id, claim.mail.id)).for('update');
-      const now = await dbNow(tx);
-      if (
-        !m ||
-        m.state !== phase ||
-        m.cycle !== claim.mail.cycle ||
-        m.workerIncarnation !== claim.owner ||
-        !m.deadlineAt ||
-        m.deadlineAt <= now
-      )
-        return;
-      await this.settle(tx, m, decision, now);
-    });
+  async finish(
+    claim: Claim,
+    phase: 'preparing' | 'dispatching',
+    decision: Decision,
+  ): Promise<'settled' | 'lost_ownership'> {
+    return recordDeliveryDecision(this.db, () =>
+      this.db.transaction(async (tx) => {
+        const [m] = await tx.select().from(mail).where(eq(mail.id, claim.mail.id)).for('update');
+        const now = await dbNow(tx);
+        if (
+          !m ||
+          m.state !== phase ||
+          m.cycle !== claim.mail.cycle ||
+          m.workerIncarnation !== claim.owner ||
+          !m.deadlineAt ||
+          m.deadlineAt <= now
+        )
+          return 'lost_ownership' as const;
+        return this.settle(tx, m, decision, now, true);
+      }),
+    );
   }
 
   private async closeUnsent(tx: DeliveryTransaction, m: MailRow, d: Decision, now: Date): Promise<void> {
@@ -444,7 +457,13 @@ export class MailDeliveryStore {
     await tx.delete(mailPayload).where(eq(mailPayload.mailId, m.id));
   }
 
-  private async settle(tx: DeliveryTransaction, m: MailRow, decision: Decision, now: Date): Promise<void> {
+  private async settle(
+    tx: DeliveryTransaction,
+    m: MailRow,
+    decision: Decision,
+    now: Date,
+    allowLostOwnership = false,
+  ): Promise<'settled' | 'lost_ownership'> {
     let d = decision;
     const delay = retryDelaysMs[m.cycle - 1];
     if (d.state === 'retry_wait' && delay === undefined) d = { state: 'failed_exhausted', reason: 'budget_exhausted' };
@@ -469,6 +488,7 @@ export class MailDeliveryStore {
         ),
       )
       .returning({ id: mailAttempt.id });
+    if (changed.length === 0 && allowLostOwnership) return 'lost_ownership';
     if (changed.length !== 1) throw new Error('delivery.invalid_attempt');
     if (d.state === 'retry_wait') {
       const cycle = m.cycle + 1;
@@ -488,6 +508,7 @@ export class MailDeliveryStore {
       await this.closeUnsent(tx, m, d, now);
       if (d.state === 'smtp_accepted') await tx.update(mail).set({ sentAt: now }).where(eq(mail.id, m.id));
     }
+    return 'settled';
   }
 
   async recoverAbandoned(): Promise<void> {

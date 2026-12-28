@@ -49,6 +49,9 @@ import { ForgotPasswordCommand } from '../../apps/auth-service/src/modules/auth/
 import { AuthTokenIssuer } from '../../apps/auth-service/src/modules/auth/application/ports/auth-token-issuer.port';
 import { AuthStateRepositoryDrizzle } from '../../apps/auth-service/src/modules/auth/infrastructure/repositories/drizzle/auth-state-repository.drizzle';
 import { truncateAll, assertTestDatabaseOwned } from '../setup/database';
+import { inspectWindow } from '../setup/operational-snapshot';
+import * as rules from '@libs/observability/rules';
+import { verifyDelivery } from '../infrastructure/operational-signals.cjs';
 import { parseTestDsn } from '../infrastructure/ownership.cjs';
 
 describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
@@ -378,6 +381,59 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
       .where(eq(mailAttempt.mailId, id));
     expect(attempts).toEqual([{ outcome: decision.state, reason: decision.reason, dispatch: null }]);
   });
+  it.each(['confirmed', 'lost'] as const)('M5.2 stops after dispatch commit with a %s response', async (mode) => {
+    const first = worker();
+    const second = new MailDeliveryStore(plain);
+    const id = await submit();
+    await first.service.tick();
+    const event = await eventFor(id);
+    const committed = Promise.withResolvers<void>();
+    const resume = Promise.withResolvers<void>();
+    const original = first.store.beginSend.bind(first.store);
+    const begin = jest.spyOn(first.store, 'beginSend').mockImplementation(async (...args) => {
+      const confirmed = await original(...args);
+      if (!confirmed) throw new Error('test.dispatch_not_confirmed');
+      committed.resolve();
+      await resume.promise;
+      if (mode === 'lost') throw new Error('test.lost_commit_response');
+      return true;
+    });
+    const processing = first.service.process(reference(event));
+    try {
+      await Promise.race([committed.promise, processing]);
+      expect((await rowFor(id)).state).toBe('dispatching');
+      await first.service.beforeApplicationShutdown();
+    } finally {
+      resume.resolve();
+    }
+    if (mode === 'lost') await expect(processing).rejects.toThrow('test.lost_commit_response');
+    else await processing;
+    expect(first.send).not.toHaveBeenCalled();
+    const old = begin.mock.calls[0][0];
+    if (mode === 'lost') {
+      expect((await rowFor(id)).state).toBe('dispatching');
+      await db
+        .update(mail)
+        .set({ deadlineAt: new Date(0) })
+        .where(eq(mail.id, id));
+      await second.recoverAbandoned();
+      expect((await rowFor(id)).state).toBe('outcome_unknown');
+      expect(await envelopeCount(id)).toBe(0);
+      expect(await db.select().from(deliveryOutbox)).toHaveLength(1);
+    } else {
+      expect(await rowFor(id)).toMatchObject({ state: 'retry_wait', cycle: 2, reasonCode: 'shutdown' });
+      expect(await db.select().from(deliveryOutbox)).toHaveLength(2);
+      expect(await envelopeCount(id)).toBe(1);
+      const next = await lease(id, second, 2);
+      const current = await second.claim(next.ref, admitted);
+      if (!current) throw new Error('test.claim');
+      expect(current.owner).not.toEqual(old.owner);
+    }
+    await expect(first.store.finish(old, 'dispatching', { state: 'retry_wait', reason: 'shutdown' })).resolves.toBe(
+      'lost_ownership',
+    );
+    expect((await rowFor(id)).state).toBe(mode === 'lost' ? 'outcome_unknown' : 'preparing');
+  });
   it('T10 fences expired preparing and dispatching workers through independent stores', async () => {
     const id = await submit(),
       first = new MailDeliveryStore(plain),
@@ -492,6 +548,7 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
       .returning();
     await store.duePublications();
     expect((await eventFor(id)).state).toBe('parked');
+    expect((await inspectWindow(postgres)).report.counters.parkedCount).toBe(1);
     const rearm = {
       action: 'rearm_publication',
       requestId: randomUUID(),
@@ -556,12 +613,16 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
       await expect(asOperator({ ...rearm, expectedGeneration: 10 })).rejects.toThrow('operator_stale');
       await asOperator(rearm);
       await asOperator(rearm);
+      expect((await inspectWindow(postgres)).report.counters.parkedCount).toBe(0);
       await expect(asOperator({ ...rearm, expectedGeneration: 2 })).rejects.toThrow('operator_request_conflict');
       const p = await lease(id, store);
       const claim = await store.claim(p.ref, admitted);
       if (!claim) throw new Error('test.claim');
       expect(await store.beginSend(claim, 1000)).toBe(true);
       await store.finish(claim, 'dispatching', { state: 'outcome_unknown', reason: 'timeout' });
+      const observed = await inspectWindow(postgres);
+      const opened = rules.reconcileCases([], observed.report, observed.privateSample);
+      expect(opened.summary.open).toBe(1);
       const replace = {
         requestId: randomUUID(),
         action: 'replace_proven_unsent',
@@ -573,19 +634,30 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
         proof: 'provider_confirmed_nonacceptance',
         direct: { subject: 'Trusted fresh content', context: { title: 'Fixture' } },
       };
-      await expect(asOperator({ ...replace, proof: 'expired_lease' })).rejects.toThrow('invalid_operator_request');
-      await expect(asOperator({ ...replace, stoppedWorker: randomUUID() })).rejects.toThrow('operator_ineligible');
-      const attempts = await Promise.allSettled([
-        asOperator(replace),
-        asOperator({ ...replace, requestId: randomUUID() }),
-      ]);
-      const success = attempts.find((attempt) => attempt.status === 'fulfilled');
-      if (!success || success.status !== 'fulfilled') throw new Error('test.operator_replacement');
-      expect(attempts.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
-      const idempotent = await asOperator({ ...replace, requestId: success.value.requestId });
-      expect(idempotent).toEqual(success.value);
-      expect((await rowFor(id)).state).toBe('outcome_unknown');
+      await verifyDelivery(rules, {
+        opened: opened.summary,
+        afterAcknowledgement: async () => {
+          await expect(asOperator({ ...replace, proof: 'expired_lease' })).rejects.toThrow('invalid_operator_request');
+          await expect(asOperator({ ...replace, stoppedWorker: randomUUID() })).rejects.toThrow('operator_ineligible');
+          expect((await inspectWindow(postgres)).report.counters.openUnknown).toBe(1);
+          const attempts = await Promise.allSettled([
+            asOperator(replace),
+            asOperator({ ...replace, requestId: randomUUID() }),
+          ]);
+          const success = attempts.find((attempt) => attempt.status === 'fulfilled');
+          if (!success || success.status !== 'fulfilled') throw new Error('test.operator_replacement');
+          expect(attempts.filter((x) => x.status === 'fulfilled')).toHaveLength(1);
+          const idempotent = await asOperator({ ...replace, requestId: success.value.requestId });
+          expect(idempotent).toEqual(success.value);
+          expect((await rowFor(id)).state).toBe('outcome_unknown');
+          const afterReplacement = await inspectWindow(postgres);
+          const handled = rules.reconcileCases(opened.ledger, afterReplacement.report, afterReplacement.privateSample);
+          expect(handled.summary).toMatchObject({ open: 0, historyGap: false });
+          return handled.summary;
+        },
+      });
       await asOperator({ action: 'close_case', requestId: randomUUID(), mailRef: id, expectedCycle: 1 });
+      expect((await inspectWindow(postgres)).report.counters).toMatchObject({ caseCount: 1, openUnknown: 0 });
     } finally {
       await individual.end();
     }
@@ -706,6 +778,12 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
     await Promise.all([w.service.process(reference(ev)), w.service.process(reference(ev))]);
     expect(w.send).toHaveBeenCalledTimes(1);
     expect(await notices.deliveryOutcome(m.notificationId)).toBe('smtp_partial');
+    const observed = await inspectWindow(postgres);
+    expect(observed.report.counters).toMatchObject({ caseCount: 1, openPartial: 1 });
+    expect(rules.reconcileCases([], observed.report, observed.privateSample).summary).toMatchObject({
+      newCases: 1,
+      open: 1,
+    });
     expect(await notices.getUnreadCount(a.id)).toBe(1);
   });
   it('T07 an external intent is withdrawn when the address acquires its first account before dispatch', async () => {

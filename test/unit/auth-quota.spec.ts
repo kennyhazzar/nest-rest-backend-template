@@ -60,7 +60,7 @@ describe('Shared admission limits', () => {
       3,
     );
     expect(client.eval).toHaveBeenCalledTimes(3);
-    storage.onApplicationShutdown();
+    await storage.onApplicationShutdown();
     expect(client.disconnect).toHaveBeenCalledTimes(1);
   });
 
@@ -83,7 +83,7 @@ describe('Shared admission limits', () => {
       await expect(storage.increment(login, 60000, 11, 60000, 'default')).rejects.toThrow(ServiceUnavailableException);
       expect(client.eval).not.toHaveBeenCalled();
     } finally {
-      storage.onApplicationShutdown();
+      await storage.onApplicationShutdown();
     }
   });
 
@@ -98,6 +98,6 @@ describe('Shared admission limits', () => {
       client.eval.mockResolvedValueOnce(invalid);
       await expect(take()).rejects.toThrow(ServiceUnavailableException);
     }
-    storage.onApplicationShutdown();
+    await storage.onApplicationShutdown();
   });
 });

@@ -1,55 +1,11 @@
-import type { ConfigService } from '@nestjs/config';
-import type { Socket } from 'node:net';
-import { Client, Pool } from 'pg';
-import { drizzle, type NodePgDatabase } from 'drizzle-orm/node-postgres';
+import type { Client } from 'pg';
 import { pgOptions, verifySession, environmentOf } from './pg-policy.cjs';
 import { acquire, readPrefix, release } from './migration-history.cjs';
 import { programs, catalogVersion } from './schema-head.cjs';
+import { SessionClient } from './runtime-pool';
+export { createDrizzleConnection } from './runtime-pool';
 
-type ServiceRole = 'backend' | 'auth-service';
 type DatabaseWork = (client: Client) => Promise<void>;
-
-// pg-pool stops its connection timer before calling onConnect. Give each new
-// client its own monotonic start time so TLS, login and verification share one budget.
-class SessionClient extends Client {
-  declare readonly connection: { stream: Socket };
-  readonly startedAt = performance.now();
-}
-
-/** A service owns its pool. Nest closes it after workers have had a chance to drain. */
-export function createDrizzleConnection<TSchema extends Record<string, unknown>>(
-  config: ConfigService,
-  role: ServiceRole,
-  schema: TSchema,
-): NodePgDatabase<TSchema> {
-  const environment = config.getOrThrow<string>('host.environment');
-  const options = pgOptions(config.getOrThrow('database'), environment, role);
-  const pool = new Pool({
-    ...options,
-    Client: SessionClient,
-    async onConnect(client: SessionClient) {
-      const deadline = client.startedAt + options.connectionTimeoutMillis;
-      try {
-        const remaining = Math.floor(deadline - performance.now());
-        if (!(remaining > 0)) throw new Error('DATABASE_SESSION_TIMEOUT');
-        await verifySession(client, options, environment === 'production', remaining);
-        if (performance.now() >= deadline) throw new Error('DATABASE_SESSION_TIMEOUT');
-      } catch (error) {
-        // pg-pool removes this client on hook rejection and awaits client.end().
-        // Force its socket closed even if an invalid peer ignores graceful termination.
-        client.connection.stream.destroy();
-        throw error;
-      }
-    },
-  });
-  // An idle client can error outside a query. Never forward a driver message to logs.
-  pool.on('error', () => console.error('DATABASE_POOL_CONNECTION_LOST'));
-  return Object.assign(drizzle(pool, { schema }), {
-    async onApplicationShutdown() {
-      await pool.end();
-    },
-  });
-}
 
 /** Runtime checks the exact prefix and seed marker. Only the release job inspects the full catalog. */
 async function checkHistory(client: Client, installed: boolean) {
@@ -81,26 +37,41 @@ async function withVerifiedHistory(
   snapshot: Record<string, unknown>,
   job: 'preflight' | 'bootstrap',
   work?: DatabaseWork,
+  signal?: AbortSignal,
 ) {
   const environment = environmentOf(snapshot);
   const options = pgOptions(snapshot.database, environment, job);
-  const client = new Client(options);
+  signal?.throwIfAborted();
+  const client = new SessionClient(options);
   const stop = new AbortController();
-  let closing: Promise<void> | undefined;
-  const close = () => (closing ??= client.end().catch(() => undefined));
   const abort = () => {
     stop.abort();
-    void close();
+    client.destroySocket();
+  };
+  const interrupted = () => {
+    // Keep the original shutdown reason even when pg reports socket closure first.
+    // AbortController preserves an earlier internal timeout or driver failure.
+    stop.abort(signal?.reason);
+    client.destroySocket();
+  };
+  const fail = (): never => {
+    if (signal?.aborted && stop.signal.reason === signal.reason) signal.throwIfAborted();
+    throw new Error(job === 'preflight' ? 'DATABASE_PREFLIGHT_FAILED' : 'BOOTSTRAP_FAILED');
   };
   const limit = setTimeout(abort, job === 'preflight' ? 45_000 : 120_000);
   client.on('error', abort);
-  process.once('SIGINT', abort);
-  process.once('SIGTERM', abort);
+  if (job === 'bootstrap') {
+    process.once('SIGINT', abort);
+    process.once('SIGTERM', abort);
+  }
+  signal?.addEventListener('abort', interrupted, { once: true });
   try {
     await client.connect();
+    stop.signal.throwIfAborted();
     await verifySession(client, options, environment === 'production');
     await acquire(client, stop.signal);
     try {
+      stop.signal.throwIfAborted();
       await checkHistory(client, job === 'preflight');
       stop.signal.throwIfAborted();
       if (work) await work(client);
@@ -109,24 +80,28 @@ async function withVerifiedHistory(
     }
     stop.signal.throwIfAborted();
   } catch {
-    throw new Error(job === 'preflight' ? 'DATABASE_PREFLIGHT_FAILED' : 'BOOTSTRAP_FAILED');
+    fail();
   } finally {
-    await close();
+    await client.end().catch(() => stop.abort());
     clearTimeout(limit);
+    signal?.removeEventListener('abort', interrupted);
     client.off('error', abort);
     process.off('SIGINT', abort);
     process.off('SIGTERM', abort);
   }
+  if (stop.signal.aborted) fail();
 }
 
 /** Validate all local settings before opening any socket. Local Docker runs auth before backend seed. */
 export async function preflightDatabase(
   snapshot: Record<string, unknown>,
-  ...args: ['auth-service'] | ['backend', DatabaseWork]
+  ...args: ['auth-service', AbortSignal?] | ['backend', DatabaseWork, AbortSignal?]
 ): Promise<void> {
   const environment = environmentOf(snapshot);
   pgOptions(snapshot.database, environment, args[0]);
-  if (environment === 'production') await withVerifiedHistory(snapshot, 'preflight', args[1]);
+  const [work, signal] = args[0] === 'backend' ? ([args[1], args[2]] as const) : ([undefined, args[1]] as const);
+  signal?.throwIfAborted();
+  if (environment === 'production') await withVerifiedHistory(snapshot, 'preflight', work, signal);
 }
 
 export async function bootstrapDatabase(snapshot: Record<string, unknown>, work: DatabaseWork): Promise<void> {

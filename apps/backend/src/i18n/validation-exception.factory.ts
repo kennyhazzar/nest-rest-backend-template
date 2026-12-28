@@ -1,8 +1,69 @@
 import { BadRequestException, ValidationError } from '@nestjs/common';
 
+import * as messages from './en/validation.json';
+
+// Only public DTO field names can be reflected. Dynamic keys, array indexes and raw values are omitted.
+const dtoFields = new Set([
+  'accessToken',
+  'action',
+  'answer',
+  'birthday',
+  'blocked',
+  'captchaProof',
+  'challengeId',
+  'channels',
+  'code',
+  'configJson',
+  'content',
+  'context',
+  'count',
+  'country',
+  'csrfToken',
+  'currentPassword',
+  'defaultDifficulty',
+  'description',
+  'difficulty',
+  'email',
+  'expectedActiveConfigId',
+  'externalId',
+  'file',
+  'fileId',
+  'gender',
+  'generator',
+  'id',
+  'isRead',
+  'key',
+  'language',
+  'locale',
+  'middleName',
+  'name',
+  'newPassword',
+  'notificationChannels',
+  'page',
+  'password',
+  'per_page',
+  'phone',
+  'proof',
+  'refreshToken',
+  'requestId',
+  'retryFailed',
+  'roleId',
+  'subject',
+  'surname',
+  'templateCode',
+  'theme',
+  'title',
+  'token',
+  'type',
+  'userId',
+  'value',
+  'verified',
+  'versionId',
+]);
+
 type ValidationMessage = {
   message: string;
-  args: Record<string, unknown>;
+  args: { property: string };
 };
 
 const constraintToTranslationKey: Record<string, string> = {
@@ -31,34 +92,30 @@ const constraintToTranslationKey: Record<string, string> = {
   validateNested: 'validation.VALIDATE_NESTED',
 };
 
+// A message array on an arbitrary HttpException is never a validation result.
+const projected = new WeakMap<Error, readonly ValidationMessage[]>();
+export function validationDetails(error: Error) {
+  return projected.get(error);
+}
+
 export function createValidationException(errors: ValidationError[]): BadRequestException {
-  return new BadRequestException({
-    message: flattenValidationErrors(errors),
-  });
+  const clean = errors.flatMap(flattenValidationErrors);
+  const failure = new BadRequestException({ message: clean });
+  projected.set(failure, clean);
+  return failure;
 }
 
-function flattenValidationErrors(errors: ValidationError[], parentPath?: string): ValidationMessage[] {
-  return errors.flatMap((error) => {
-    const property = parentPath ? `${parentPath}.${error.property}` : error.property;
-    const messages = Object.entries(error.constraints ?? {}).map(([constraint, rawMessage]) => ({
-      message: resolveValidationMessageKey(constraint, rawMessage),
-      args: {
-        property,
-        ...(/(?:^|\.)(?:password|currentPassword|newPassword|token|accessToken|refreshToken|csrfToken|captchaProof|proof|answer)$/i.test(
-          property,
-        )
-          ? {}
-          : { value: error.value }),
-      },
-    }));
-
-    if (!error.children?.length) return messages;
-    return [...messages, ...flattenValidationErrors(error.children, property)];
+function flattenValidationErrors(error: ValidationError): ValidationMessage[] {
+  const property = dtoFields.has(error.property) ? error.property : 'field';
+  const details = Object.entries(error.constraints ?? {}).map(([constraint, raw]) => {
+    const key = raw.startsWith('validation.') ? raw.slice('validation.'.length) : '';
+    const message =
+      key !== 'default' && Object.hasOwn(messages, key) && typeof messages[key as keyof typeof messages] === 'string'
+        ? raw
+        : Object.hasOwn(constraintToTranslationKey, constraint)
+          ? constraintToTranslationKey[constraint]
+          : 'validation.INVALID';
+    return Object.freeze({ message, args: Object.freeze({ property }) });
   });
-}
-
-function resolveValidationMessageKey(constraint: string, rawMessage: string): string {
-  return rawMessage.startsWith('validation.')
-    ? rawMessage
-    : (constraintToTranslationKey[constraint] ?? 'validation.INVALID');
+  return [...details, ...(error.children ?? []).flatMap(flattenValidationErrors)];
 }

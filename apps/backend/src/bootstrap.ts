@@ -11,29 +11,32 @@ import fastifyCookie from '@fastify/cookie';
 import fastifyMultipart from '@fastify/multipart';
 import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
+import { installAdmission } from './common/http-admission';
 import { AllExceptionFilter } from './exceptions';
-import { LanguageInterceptor, LoggerInterceptor, TransformInterceptor } from './interceptors';
+import { LanguageInterceptor, observeHttp, TransformInterceptor } from './interceptors';
 import { I18nService } from './i18n';
 import { createValidationException } from './i18n/validation-exception.factory';
 
-/** Header a client may send to propagate its own request id. */
-const REQUEST_ID_HEADER = 'x-request-id';
-/** Header the server always sends back with the effective request id (client-supplied or generated). */
 const REQUEST_ID_HEADER_RESPONSE = 'X-Request-Id';
-/** Restricts accepted client-supplied request ids to a safe character set/length before they are ever logged or echoed back, so a client cannot inject arbitrary header content via this value. */
-const REQUEST_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
 
 /** The same Fastify settings are used by the server and the E2E harness. */
 export function createBackendAdapter(trustedProxies: false | string[] = false): FastifyAdapter {
   return new FastifyAdapter({
     trustProxy: trustedProxies,
-    // Reuse an inbound x-request-id if the client already provided one (e.g. propagated from an
-    // upstream gateway), otherwise mint a fresh UUID. Validated against REQUEST_ID_PATTERN first
-    // so an attacker-controlled header can't smuggle unexpected content into logs/response headers.
-    genReqId: (request) => {
-      const requestId = request.headers[REQUEST_ID_HEADER];
-      const candidate = Array.isArray(requestId) ? requestId[0] : requestId;
-      return typeof candidate === 'string' && REQUEST_ID_PATTERN.test(candidate) ? candidate : randomUUID();
+    requestIdHeader: false,
+    genReqId: () => randomUUID(),
+    frameworkErrors: (error, request, reply) => {
+      observeHttp(request, reply);
+      const missing = error.code === 'FST_ERR_MAX_PARAM_LENGTH';
+      reply.code(missing ? 404 : 400).send({
+        error: {
+          code: missing ? 'NOT_FOUND' : 'BAD_REQUEST',
+          message: missing ? 'Route not found' : 'Bad request',
+          details: {},
+          request_id: request.id,
+        },
+      });
     },
     requestTimeout: 300000,
     bodyLimit: 1024 * 1024 * 50,
@@ -42,17 +45,19 @@ export function createBackendAdapter(trustedProxies: false | string[] = false): 
 
 /** Configure the real HTTP pipeline before either app.listen() or app.init(). */
 export async function configureBackendApplication(app: NestFastifyApplication): Promise<void> {
-  // The mail provider must cancel and await owned sends when the production process stops.
-  app.enableShutdownHooks(['SIGINT', 'SIGTERM']);
   const httpServer = app.getHttpAdapter();
   const fastify = httpServer.getInstance();
-  const logger = app.get(Logger);
-  app.useLogger(logger);
-  app.flushLogs();
-
+  fastify.addHook('onRequest', async (request, reply) => {
+    observeHttp(request, reply);
+  });
+  installAdmission(app, app.get(RuntimeLifecycle));
   const configService = app.get(ConfigService);
   const i18nService = app.get(I18nService);
   const environment = configService.getOrThrow('host.environment');
+  if (environment !== 'production') {
+    app.useLogger(app.get(Logger));
+    app.flushLogs();
+  }
   const authConfiguration = resolveAuthConfiguration((key) => configService.get<unknown>(key));
 
   // Cookie plugin: `secret` enables Fastify's signed-cookie support, used for the CSRF cookie.
@@ -67,12 +72,6 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
       fields: 20,
       fieldSize: 1024 * 1024,
     },
-  });
-
-  // Echo the effective request id back on every response, so a client-reported issue can be
-  // correlated with server-side logs even when the client didn't supply its own id.
-  fastify.addHook('onRequest', async (request, reply) => {
-    reply.header(REQUEST_ID_HEADER_RESPONSE, request.id);
   });
 
   // CORS origin allowlist: the configured host origin, plus the local Vite dev server outside
@@ -199,6 +198,6 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
   );
   // Order matters: language must be resolved before other interceptors run, since downstream
   // response shaping (TransformInterceptor) may need to translate message fields.
-  app.useGlobalInterceptors(new LanguageInterceptor(i18nService), new LoggerInterceptor(), new TransformInterceptor());
+  app.useGlobalInterceptors(new LanguageInterceptor(i18nService), new TransformInterceptor());
   app.useGlobalFilters(new AllExceptionFilter(httpServer, i18nService));
 }

@@ -121,18 +121,19 @@ describe('PostgreSQL trust policy', () => {
 describe('service startup gate', () => {
   afterEach(() => jest.restoreAllMocks());
 
-  function session() {
+  function session(visit?: (stage: string) => void) {
     const state = {
       shape: { mandatory: true, pk: true, cols: ['id:integer', 'hash:text', 'created_at:bigint'] },
       history: programs.map(({ when, hash }, i) => ({ id: 3 * i + 1, hash, created_at: String(when) })),
       seed: [{ id: true, mode: 'initialized', catalogVersion }],
       sql: [] as string[],
     };
-    const connected = jest.spyOn(Client.prototype, 'connect').mockImplementation(async () => undefined);
-    const closed = jest.spyOn(Client.prototype, 'end').mockImplementation(async () => undefined);
+    const connected = jest.spyOn(Client.prototype, 'connect').mockImplementation(async () => visit?.('connect'));
+    const closed = jest.spyOn(Client.prototype, 'end').mockImplementation(async () => visit?.('finish_connection'));
     jest.spyOn(Client.prototype, 'query').mockImplementation(async (stmt: unknown) => {
       const sql = typeof stmt === 'string' ? stmt : (stmt as { text: string }).text;
       state.sql.push(sql);
+      visit?.(sql);
       if (sql.includes('pg_stat_ssl')) return { rows: [identity] };
       if (sql.includes('pg_try_advisory_lock')) return { rows: [{ locked: true }] };
       if (sql.includes('AS present')) return { rows: [{ present: true }] };
@@ -144,6 +145,34 @@ describe('service startup gate', () => {
     });
     return { state, connected, closed };
   }
+
+  it.each(['connect', 'pg_stat_ssl', 'pg_try_advisory_lock', 'FROM public.template_seed_state', 'finish_connection'])(
+    'returns the original drain reason after interrupted production preflight at %s',
+    async (stage) => {
+      const shutdown = new AbortController();
+      const { closed } = session((at) => {
+        if (!at.includes(stage)) return;
+        shutdown.abort();
+        if (stage !== 'finish_connection') throw new Error('test.socket_closed');
+      });
+      const result = await preflightDatabase(profile, 'auth-service', shutdown.signal).catch((error: unknown) => error);
+      expect(shutdown.signal.aborted).toBe(true);
+      expect(result).toBe(shutdown.signal.reason);
+      expect(closed).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('does not reclassify a failed preflight when the drain signal arrives during cleanup', async () => {
+    const shutdown = new AbortController();
+    const { state } = session((stage) => {
+      if (stage === 'finish_connection') shutdown.abort();
+    });
+    state.seed = [];
+    await expect(preflightDatabase(profile, 'auth-service', shutdown.signal)).rejects.toThrow(
+      'DATABASE_PREFLIGHT_FAILED',
+    );
+    expect(shutdown.signal.aborted).toBe(true);
+  });
 
   it('gates only production and reconciles the initialized backend once, under the same advisory lock', async () => {
     const { state, connected, closed } = session();

@@ -4,7 +4,7 @@ import { Test } from '@nestjs/testing';
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import { IsString } from 'class-validator';
 import { FastifyRequest } from 'fastify';
-import { Logger } from 'nestjs-pino';
+import { RuntimeLifecycle } from '@libs/common/runtime-lifecycle';
 
 import { configureBackendApplication, createBackendAdapter } from './bootstrap';
 import { I18nService } from './i18n';
@@ -45,10 +45,15 @@ describe('Shared backend HTTP configuration', () => {
       settings: { language: 'en' },
       swagger: { enabled: false },
     });
-    const logger = { log: jest.fn(), error: jest.fn(), warn: jest.fn(), debug: jest.fn(), verbose: jest.fn() };
+    const lifecycle = new RuntimeLifecycle();
+    lifecycle.serve();
     const module = await Test.createTestingModule({
       controllers: [BootstrapProbeController],
-      providers: [I18nService, { provide: ConfigService, useValue: config }, { provide: Logger, useValue: logger }],
+      providers: [
+        I18nService,
+        { provide: ConfigService, useValue: config },
+        { provide: RuntimeLifecycle, useValue: lifecycle },
+      ],
     }).compile();
     app = module.createNestApplication<NestFastifyApplication>(createBackendAdapter());
     shutdownHooks = jest.spyOn(app, 'enableShutdownHooks');
@@ -61,8 +66,8 @@ describe('Shared backend HTTP configuration', () => {
     await app?.close();
   });
 
-  it('registers production signal shutdown hooks for owned transport cleanup', () => {
-    expect(shutdownHooks).toHaveBeenCalledWith(['SIGINT', 'SIGTERM']);
+  it('leaves signal ownership with the process lifecycle', () => {
+    expect(shutdownHooks).not.toHaveBeenCalled();
   });
 
   it('uses the prefix, response envelope, cookie parsing and language pipeline', async () => {
@@ -75,13 +80,13 @@ describe('Shared backend HTTP configuration', () => {
     expect(response.json()).toEqual({ data: { cookie: 'hello', language: 'ru' } });
   });
 
-  it('preserves safe request IDs, CORS and production security headers', async () => {
+  it('generates server request IDs and preserves CORS and production security headers', async () => {
     const response = await app.inject({
       method: 'GET',
       url: '/api/v1/bootstrap-probe',
       headers: { origin: 'https://client.example', 'x-request-id': 'request-123' },
     });
-    expect(response.headers['x-request-id']).toBe('request-123');
+    expect(response.headers['x-request-id']).toMatch(/^[a-f0-9-]{36}$/);
     expect(response.headers['access-control-allow-origin']).toBe('https://client.example');
     expect(response.headers['content-security-policy']).toContain("default-src 'self'");
     expect(response.headers['content-security-policy']).not.toContain("'unsafe-eval'");
@@ -106,6 +111,30 @@ describe('Shared backend HTTP configuration', () => {
     expect(valid.json()).toEqual({ data: { name: 'test' } });
     const invalid = await app.inject({ method: 'POST', url: '/api/v1/bootstrap-probe', payload: { name: 42 } });
     expect(invalid.statusCode).toBe(400);
+  });
+
+  it.each(['/api/v1/%FF-controlled-marker', '/api/v1/missing-controlled-marker?controlled-marker'])(
+    'does not reflect invalid paths and request IDs',
+    async (url) => {
+      const inbound = '9ae0c7ca-6246-4d86-bcdf-1e005269e033';
+      const result = await app.inject({ method: 'GET', url, headers: { 'x-request-id': inbound } });
+      expect([400, 404]).toContain(result.statusCode);
+      expect(result.headers['x-request-id']).not.toBe(inbound);
+      expect(result.json().error.request_id).toEqual(result.headers['x-request-id']);
+      expect(result.body).not.toContain('controlled-marker');
+    },
+  );
+  it('does not reflect malformed JSON or submitted DTO values', async () => {
+    for (const payload of ['{"name":["controlled-marker"]}', '{"name":"controlled-marker",}']) {
+      const result = await app.inject({
+        method: 'POST',
+        url: '/api/v1/bootstrap-probe',
+        payload,
+        headers: { 'content-type': 'application/json' },
+      });
+      expect(result.statusCode).toBe(400);
+      expect(result.body).not.toContain('controlled-marker');
+    }
   });
 
   it('parses multipart uploads through the production plugin', async () => {

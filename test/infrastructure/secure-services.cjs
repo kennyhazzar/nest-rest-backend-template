@@ -243,6 +243,52 @@ async function secureServices(ctx, redisImage, minioImage, mailImage) {
       },
     };
   }
-  return { config, caFile, quota };
+  // Only after the old application pair is gone. Keep exact object versions
+  // while removing the writer's credentials and retiring its entire broker.
+  async function replaceWriters() {
+    const newId = 'writer' + randomBytes(12).toString('hex');
+    const newSecret = password();
+    try {
+      await ctx.docker([
+        'exec',
+        '--env',
+        'NEXT_ID=' + newId,
+        '--env',
+        'NEXT_SECRET=' + newSecret,
+        objects.id,
+        'sh',
+        '-ec',
+        'mc admin user disable local "$APP_ACCESS"; mc admin user add local "$NEXT_ID" "$NEXT_SECRET"; mc admin policy attach local object-test --user "$NEXT_ID"',
+      ]);
+    } catch {
+      throw new Error('FIXTURE_REVOKE_FAILED');
+    }
+    const next = { worker: password(), publisher: password(), captcha: password() };
+    const users = acl
+      .slice(0, 4)
+      .filter((rule) => !rule.startsWith('user denied '))
+      .map((rule) =>
+        rule
+          .replace(secrets.worker, next.worker)
+          .replace(secrets.publisher, next.publisher)
+          .replace(secrets.captcha, next.captcha),
+      );
+    const replacement = await redis('newbroker', users);
+    const settings = (/** @type {boolean} */ host) => {
+      const current = config(host);
+      for (const purpose of /** @type {const} */ (['worker', 'publisher', 'captcha'])) {
+        Object.assign(current.redis[purpose], {
+          password: next[purpose],
+          host: host ? 'localhost' : 'newbroker',
+          port: host ? replacement.ports['6379'] : 6379,
+        });
+      }
+      current.s3.accessKey = newId;
+      current.s3.secretKey = newSecret;
+      return current;
+    };
+    return settings;
+  }
+  return { config, caFile, quota, replaceWriters };
 }
 module.exports = { pgServer, secureServices, mount };

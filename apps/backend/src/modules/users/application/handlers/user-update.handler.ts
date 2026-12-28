@@ -28,7 +28,7 @@ export class UserUpdateHandler implements ICommandHandler<UserUpdateCommand> {
       throw new NotFoundException('user.notFound');
     }
 
-    this.logger.log(`User updated: userId=${updated.id} email=${updated.email}`);
+    this.logger.log('USER_UPDATED');
     return UserMapper.toDto(updated);
   }
 }

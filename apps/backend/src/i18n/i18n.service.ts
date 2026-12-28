@@ -77,9 +77,18 @@ export class I18nService {
     return /^[a-z][a-z0-9_-]*(\.[a-zA-Z0-9_-]+)+$/.test(value);
   }
 
+  hasTranslation(value: unknown): value is string {
+    return (
+      typeof value === 'string' &&
+      value.length <= 128 &&
+      this.isTranslationKey(value) &&
+      typeof this.lookup(dictionaries.en, value) === 'string'
+    );
+  }
+
   private lookup(dictionary: TranslationDictionary, key: string): unknown {
     return key.split('.').reduce<unknown>((acc, segment) => {
-      if (acc && typeof acc === 'object' && segment in acc) {
+      if (acc && typeof acc === 'object' && Object.hasOwn(acc, segment)) {
         return (acc as Record<string, unknown>)[segment];
       }
       return undefined;

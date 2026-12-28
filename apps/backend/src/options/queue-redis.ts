@@ -12,8 +12,16 @@ export class QueueRedis extends Redis {
   private selected?: Redis['stream'];
   private selection?: Promise<void>;
 
+  constructor(
+    options: RedisOptions,
+    private readonly owner?: (client: QueueRedis) => void,
+  ) {
+    super(options);
+    owner?.(this);
+  }
+
   override duplicate(options?: Partial<RedisOptions>): QueueRedis {
-    return new QueueRedis({ ...this.options, ...options, db: this.options.db, enableReadyCheck: true });
+    return new QueueRedis({ ...this.options, ...options, db: this.options.db, enableReadyCheck: true }, this.owner);
   }
 
   override sendCommand(command: Command, stream?: Parameters<Redis['sendCommand']>[1]): unknown {
@@ -55,8 +63,7 @@ export class QueueRedis extends Redis {
   }
 }
 
-// BullMQ's public driver factory also covers the separate blocking connection created by Worker.
-// BullMQ keeps ownership of its clients and its normal close, retry and timeout policies.
+// The publisher and one-shot purge keep their own connection policies.
 function createQueueClient(options: BullRedisOptions) {
   if (options.url) throw new Error('redis.unexpectedQueueUrl');
   const {
@@ -86,6 +93,9 @@ function createQueueClient(options: BullRedisOptions) {
     connectTimeout,
     enableReadyCheck: true,
   });
+  return bullClient(redis);
+}
+export function bullClient(redis: QueueRedis) {
   // BullMQ types refer to its private ioredis 5.10 copy. Our direct ioredis 5.11 has the same
   // public client API but distinct private members. Keep that bridge at the driver's adapter only.
   return createIORedisClient(redis as unknown as Parameters<typeof createIORedisClient>[0]);

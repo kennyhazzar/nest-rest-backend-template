@@ -4,8 +4,8 @@ const { isAbsolute, resolve } = require('node:path');
 const { parse } = require('dotenv');
 const yaml = require('js-yaml');
 
-/** @typedef {'backend'|'auth-service'|'bootstrap'|'migrate'|'operator'} Role */
-/** @typedef {'purge'|'decision'|'check'} Action */
+/** @typedef {'backend'|'auth-service'|'bootstrap'|'migrate'|'operator'|'inspect'} Role */
+/** @typedef {'purge'|'decision'|'check'|'snapshot'|'verify-restore'} Action */
 /** @typedef {Record<string,unknown>} Fields */
 
 const text = 'string',
@@ -60,9 +60,25 @@ function schema(role, action) {
       return common;
     case 'bootstrap':
       return { ...common, 'admin?': { email: text, password: text } };
+    case 'inspect':
+      if (action === 'snapshot') return { ...common, inspection: { action: text } };
+      if (action !== 'verify-restore') throw new Error('CONFIG_ROLE_INVALID');
+      return {
+        ...common,
+        inspection: { action: text, manifestFile: text },
+        s3: {
+          endpoint: text,
+          bucket: text,
+          region: text,
+          accessKey: text,
+          secretKey: text,
+          forcePathStyle: flag,
+          'caFile?': text,
+        },
+      };
     case 'operator': {
       const { password: unused, ...endpoint } = db;
-      if (!action) throw new Error('CONFIG_ROLE_INVALID');
+      if (action !== 'decision' && action !== 'purge' && action !== 'check') throw new Error('CONFIG_ROLE_INVALID');
       return {
         ...common,
         database: endpoint,
@@ -218,6 +234,9 @@ function checkEnvironment(role, action, env) {
       (role !== 'backend' && /^(MAILER_|S3_|APP_ENCRYPTION_KEY|QUOTA_)/.test(name)) ||
       (role !== 'backend' && role !== 'auth-service' && /^(JWT_|CAPTCHA_|AUTH_RPC_)/.test(name)) ||
       (role !== 'operator' && name === 'M3_OPERATOR_DSN') ||
+      (role === 'inspect' && /^(POSTGRES_|AWS_|PG$)/i.test(name)) ||
+      (name.startsWith('INSPECT_') &&
+        (role !== 'inspect' || !name.startsWith(action === 'snapshot' ? 'INSPECT_SNAPSHOT_' : 'INSPECT_RECOVERY_'))) ||
       (role === 'operator' && name === 'POSTGRES_PASSWORD') ||
       ((role !== 'operator' || action !== 'purge') && name.startsWith('REDIS_PURGE_')) ||
       (role !== 'backend' &&
@@ -247,6 +266,7 @@ function readProfile(role, action) {
   if (!profile || profile !== mode || !['development', 'test', 'production'].includes(profile))
     throw new Error('CONFIG_PROFILE_MISMATCH');
   const prod = profile === 'production';
+  if (role === 'inspect' && !prod) throw new Error('CONFIG_PROFILE_MISMATCH');
   if (prod && (!filename || !isAbsolute(filename))) throw new Error('CONFIG_PROFILE_MISMATCH');
   const file = resolve(filename || (mode === 'test' ? 'config.test.yaml' : 'config.yaml'));
   if (prod) checkEnvironment(role, action, process.env);
@@ -270,10 +290,19 @@ function readProfile(role, action) {
   }
   if (fields(input.host).environment !== profile) throw new Error('CONFIG_PROFILE_MISMATCH');
   if ((prod || input.role !== undefined) && input.role !== role) throw new Error('CONFIG_ROLE_INVALID');
+  if (role === 'inspect' && fields(input.inspection).action !== action) throw new Error('CONFIG_ROLE_INVALID');
   if (!prod) return input;
   if (role === 'migrate' && !input.database) throw new Error('MIGRATION_DATABASE_CONFIG_INVALID');
   try {
-    return fields(decode(input, schema(role, action), process.env));
+    const env =
+      role === 'inspect'
+        ? Object.fromEntries(
+            Object.keys(process.env)
+              .filter((name) => name.startsWith('INSPECT_'))
+              .map((name) => [name, process.env[name]]),
+          )
+        : process.env;
+    return fields(decode(input, schema(role, action), env));
   } catch {
     throw new Error('CONFIG_FORMAT_INVALID');
   }

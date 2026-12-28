@@ -270,13 +270,14 @@ export class PostgresCaptchaPool extends CaptchaPoolRepository implements OnAppl
     return h.rows;
   }
   private cursor = '';
-  async replenish() {
+  async replenish(accepting: () => boolean = () => true) {
     if (!this.settings.generate) return;
     const ids = await this.db.execute<{
       id: string;
     }>(sql`SELECT id FROM captcha_config WHERE state IN ('preparing','active','ready') AND "pepperId"=${this.settings.pepperId}
       ${this.cursor ? sql`AND id>${this.cursor}` : sql.empty()} ORDER BY id LIMIT 10`);
     for (const { id } of ids.rows) {
+      if (!accepting()) return;
       this.cursor = id;
       await this.db.transaction(async (tx) => {
         const c = await lockedConfig(tx, id);

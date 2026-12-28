@@ -1,12 +1,13 @@
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
-import type { ArgumentsHost, ExecutionContext, HttpServer } from '@nestjs/common';
+import type { ArgumentsHost, HttpServer } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { PinoLogger } from 'nestjs-pino';
+import { EventEmitter } from 'node:events';
+import type { FastifyRequest, FastifyReply } from 'fastify';
+import * as telemetry from '@libs/observability/logger';
 import { pino } from 'pino';
-import { lastValueFrom, of } from 'rxjs';
 import { AllExceptionFilter } from '../exceptions';
-import { LoggerInterceptor } from '../interceptors/logger-interceptor';
+import { observeHttp } from '../interceptors/logger-interceptor';
 import { LoggerModuleOptions } from '../options/logger.module.options';
 import { createValidationException } from '../i18n/validation-exception.factory';
 import { createAuthTestConfiguration } from '../../../../test/fixtures/auth.configuration';
@@ -31,11 +32,12 @@ describe('M2 authentication HTTP log boundaries', () => {
         callback();
       },
     });
+    const requestId = randomUUID();
     const logger = pino({ serializers: options.pinoHttp.serializers, redact: options.pinoHttp.redact }, destination);
     logger.info(
       {
         req: {
-          id: 'request-safe',
+          id: requestId,
           method: 'GET',
           url: `/reset-password?token=${secret}`,
           headers: {
@@ -52,13 +54,14 @@ describe('M2 authentication HTTP log boundaries', () => {
     );
     const output = chunks.join('');
     expect(output.includes(secret)).toBe(false);
-    expect(JSON.parse(output).req).toMatchObject({ id: 'request-safe', method: 'GET', url: '/reset-password' });
+    expect(JSON.parse(output).req).toEqual({ id: requestId, method: 'GET', route: 'unmatched' });
     destination.end();
   });
 
-  it('logs only a technical failure code/path for SQL parameters and recovery URLs', () => {
+  it('returns only a technical failure code for SQL parameters and recovery URLs', () => {
     const secret = randomBytes(32).toString('hex');
-    const error = jest.spyOn(PinoLogger.prototype, 'error').mockImplementation(() => undefined);
+    const requestId = randomUUID();
+    const error = jest.spyOn(telemetry, 'recordEvent');
     try {
       const reply = { status: jest.fn(), send: jest.fn(), raw: { uncork: jest.fn() } };
       reply.status.mockReturnValue(reply);
@@ -68,43 +71,58 @@ describe('M2 authentication HTTP log boundaries', () => {
           getRequest: () => ({
             url: `/api/v1/auth/reset-password?token=${secret}`,
             method: 'POST',
-            id: 'request-safe',
+            id: requestId,
             headers: { referer: `https://client.example/?token=${secret}` },
           }),
           getResponse: () => reply,
         }),
       } as unknown as ArgumentsHost;
       new AllExceptionFilter({} as HttpServer).catch(new Error(`Failed query: controlled\nparams: ${secret}`), host);
-      const logged = JSON.stringify(error.mock.calls);
-      expect(logged.includes(secret)).toBe(false);
-      expect(error).toHaveBeenCalledWith(
-        expect.objectContaining({ msg: 'INTERNAL_SERVER_ERROR', url: '/api/v1/auth/reset-password' }),
-      );
+      expect(JSON.stringify(reply.send.mock.calls).includes(secret)).toBe(false);
+      expect(reply.send).toHaveBeenCalledWith({
+        error: expect.objectContaining({ code: 'INTERNAL_SERVER_ERROR', request_id: requestId }),
+      });
+      // Completion is emitted exactly once by the HTTP observer, never by the exception filter.
+      expect(error).not.toHaveBeenCalled();
     } finally {
       error.mockRestore();
     }
   });
 
-  it('does not log auth response contents or invalid sensitive DTO values', async () => {
+  it.each(['finish', 'close', 'timeout', 'aborted'])('emits one safe HTTP completion on %s', (event) => {
     const secret = randomBytes(32).toString('hex');
-    const debug = jest.spyOn(PinoLogger.prototype, 'debug').mockImplementation(() => undefined);
+    const debug = jest.spyOn(telemetry, 'recordEvent');
     try {
-      const context = {
-        getType: () => 'http',
-        getClass: () => class AuthProbe {},
-        switchToHttp: () => ({
-          getRequest: () => ({ url: `/api/v1/auth/login?token=${secret}`, headers: {}, method: 'POST' }),
-          getResponse: () => ({ statusCode: 201 }),
-        }),
-      } as unknown as ExecutionContext;
-      await lastValueFrom(
-        new LoggerInterceptor().intercept(context, {
-          handle: () => of({ accessToken: secret, refreshToken: secret, csrfToken: secret, proof: secret }),
+      const raw = Object.assign(new EventEmitter(), { statusCode: 201 });
+      const request = Object.assign(new EventEmitter(), { headers: { authorization: secret } });
+      const requestId = randomUUID();
+      observeHttp(
+        {
+          routeOptions: { url: '/api/v1/auth/login' },
+          id: requestId,
+          raw: request,
+          method: 'POST',
+          url: '/api/v1/auth/login?token=' + secret,
+        } as unknown as FastifyRequest,
+        { raw, header: jest.fn() } as unknown as FastifyReply,
+      );
+      (event === 'aborted' ? request : raw).emit(event);
+      raw.emit('finish');
+      raw.emit('close');
+      expect(debug).toHaveBeenCalledTimes(1);
+      expect(debug).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: 'http_complete',
+          status: event === 'finish' ? 201 : event === 'timeout' ? 504 : 499,
+          request_id: requestId,
+          route: '/api/v1/auth/login',
         }),
       );
       expect(JSON.stringify(debug.mock.calls).includes(secret)).toBe(false);
       const validation = createValidationException([
         { property: 'newPassword', value: secret, constraints: { minLength: 'bad' } },
+        { property: secret, value: secret, constraints: { isString: 'validation.' + secret } },
+        { property: 'email', value: secret, constraints: { isEmail: 'invalid' } },
       ]);
       expect(JSON.stringify(validation.getResponse()).includes(secret)).toBe(false);
     } finally {
