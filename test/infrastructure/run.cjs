@@ -65,6 +65,7 @@ async function main() {
           operation = 'tests';
           await tests(signal);
         });
+        await require('./secure-rpc.cjs').runRpcRegression(context, context.signal);
       } else {
         operation = 'tests';
         await tests(context.signal);

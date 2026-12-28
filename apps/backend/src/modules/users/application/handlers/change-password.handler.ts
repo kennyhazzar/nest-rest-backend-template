@@ -20,8 +20,12 @@ export class ChangePasswordHandler implements ICommandHandler<ChangePasswordComm
     currentPassword,
     newPassword,
     accessToken,
+    context,
   }: ChangePasswordCommand): Promise<{ success: boolean }> {
-    const result = await this.authGateway.changePassword({ userId, currentPassword, newPassword, accessToken });
+    const result = await this.authGateway.changePassword(
+      { userId, currentPassword, newPassword, accessToken },
+      context,
+    );
 
     if (!result.success) {
       this.logger.warn(`Password change rejected: userId=${userId} reason=${result.failureReason}`);

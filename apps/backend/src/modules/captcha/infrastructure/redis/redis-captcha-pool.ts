@@ -1,6 +1,7 @@
 import Redis from 'ioredis';
 import { Injectable, OnModuleDestroy } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { redisConnection } from '@/options/redis-connection';
 import { CaptchaPoolPort, PopCaptchaAssetInput, PushCaptchaAssetInput } from '../../application/ports/captcha.ports';
 
 @Injectable()
@@ -11,9 +12,7 @@ export class RedisCaptchaPool extends CaptchaPoolPort implements OnModuleDestroy
   constructor(config: ConfigService) {
     super();
     this.redis = new Redis({
-      host: config.getOrThrow<string>('redis.host'),
-      port: Number(config.getOrThrow('redis.port')),
-      password: config.get<string>('redis.password') || undefined,
+      ...redisConnection(config, 'captcha'),
       enableOfflineQueue: false,
       maxRetriesPerRequest: 0,
       commandTimeout: 500,

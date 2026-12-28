@@ -9,17 +9,6 @@ export const DrizzleProvider = {
   provide: DRIZZLE_CONNECTION,
   inject: [ConfigService],
   useFactory: (configService: ConfigService): NodePgDatabase<typeof schema> => {
-    return createDrizzleConnection(
-      {
-        host: configService.get('database.host', 'localhost'),
-        port: configService.get<number>('database.port', 5432),
-        user: configService.getOrThrow('database.username'),
-        password: String(configService.get('database.password', '')),
-        database: configService.getOrThrow('database.db'),
-        ssl: configService.get<boolean>('database.ssl', false),
-        poolMax: configService.get<number>('database.poolMax', 10),
-      },
-      schema,
-    );
+    return createDrizzleConnection(configService, 'auth-service', schema);
   },
 };

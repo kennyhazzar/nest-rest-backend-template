@@ -1,0 +1,100 @@
+role: auth-service
+host:
+  environment: production
+  origin: https://yourdomain.com
+
+database:
+  username: ${POSTGRES_USER:?POSTGRES_USER is required}
+  password: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+  host: ${POSTGRES_HOST:?POSTGRES_HOST is required}
+  port: ${POSTGRES_PORT:-5432}
+  ssl: true
+  db: ${POSTGRES_DB:?POSTGRES_DB is required}
+  # Tune based on measured concurrent load and Postgres's own max_connections; node-postgres
+  # defaults to 10, which is frequently too low to be the throughput ceiling in production.
+  poolMax: ${POSTGRES_POOL_MAX:-10}
+
+jwt:
+  algorithm: SHA512
+  access:
+    token: ${JWT_ACCESS_TOKEN:?JWT_ACCESS_TOKEN is required}
+    expires: ${JWT_ACCESS_EXPIRES:-15min}
+    jwtAlgorithm: HS256
+  refresh:
+    token: ${JWT_REFRESH_TOKEN:?JWT_REFRESH_TOKEN is required}
+    expires: ${JWT_REFRESH_EXPIRES:-7days}
+    jwtAlgorithm: HS512
+
+grpc:
+  authService:
+    bindHost: 0.0.0.0
+    port: 50051
+    sharedSecret: ${AUTH_RPC_SECRET:?required}
+    tls:
+      caFile: /run/secrets/template/backend-client-ca.crt
+      certFile: /run/secrets/template/auth-server.crt
+      keyFile: /run/secrets/template/auth-server.key
+      clientDnsName: backend.internal
+
+auth:
+  # Authentication mode for production (choose based on your client apps)
+  # - HYBRID: supports both web browsers with cookies AND mobile apps with tokens
+  # - COOKIES_ONLY: web only, maximum security with httpOnly cookies
+  # - RESPONSE_ONLY: tokens in response only (legacy mode for mobile)
+  mode: HYBRID
+  trustedOrigins: [https://yourdomain.com]
+
+  csrf:
+    # IMPORTANT: Enable CSRF protection in production for web applications
+    # GET /api/v1/auth/csrf before browser login; send its proof as X-CSRF-Token
+    enabled: true
+    preauthMaxAgeSeconds: 600
+
+  cookies:
+    accessToken:
+      name: __Host-accessToken
+      httpOnly: true # XSS protection - JavaScript cannot access
+      secure: true # REQUIRED in production - HTTPS only
+      sameSite: strict # Maximum CSRF protection for production
+      path: /
+      maxAgeSeconds: 900 # Integer seconds, additionally capped by JWT exp
+
+    refreshToken:
+      name: __Host-refreshToken
+      httpOnly: true # XSS protection - JavaScript cannot access
+      secure: true # REQUIRED in production - HTTPS only
+      sameSite: strict # Maximum CSRF protection for production
+      path: /
+      maxAgeSeconds: 604800 # Integer seconds, additionally capped by absolute session/JWT exp
+
+    csrf:
+      name: __Host-csrf-token
+      httpOnly: false # Must be readable by JavaScript for CSRF header
+      secure: true # REQUIRED in production - HTTPS only
+      sameSite: strict # Maximum CSRF protection for production
+      path: /
+      maxAgeSeconds: 604800
+
+    csrfSeed:
+      name: __Host-csrf-seed
+      httpOnly: true
+      secure: true
+      sameSite: strict
+      path: /
+      maxAgeSeconds: 600
+
+captcha:
+  pepperId: '${CAPTCHA_PEPPER_ID:-v1}'
+  storageNamespace: '${CAPTCHA_STORAGE_NAMESPACE:?CAPTCHA_STORAGE_NAMESPACE must identify this deployment}'
+  issuanceEnabled: ${CAPTCHA_ISSUANCE_ENABLED:-true}
+  generationEnabled: ${CAPTCHA_GENERATION_ENABLED:-true}
+  hashPepper: ${CAPTCHA_HASH_PEPPER:?CAPTCHA_HASH_PEPPER must be a random secret of at least 32 bytes}
+  challengeTtlSeconds: 180
+  proofTtlSeconds: 180
+  maxAttemptsPerChallenge: 2
+
+delivery:
+  payload:
+    activeKeyId: '${DELIVERY_ACTIVE_KEY_ID:-v1}'
+    # A JSON object injected by the deployment secret store, with base64-encoded 32-byte values.
+    keys: ${DELIVERY_PAYLOAD_KEYS:?DELIVERY_PAYLOAD_KEYS must contain the delivery keyring}

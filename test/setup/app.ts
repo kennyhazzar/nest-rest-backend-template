@@ -1,16 +1,16 @@
 import { Test } from '@nestjs/testing';
 import { NestFastifyApplication } from '@nestjs/platform-fastify';
 import * as supertest from 'supertest';
-import type { Pool } from 'pg';
+import { loadConfiguration } from '@libs/common/configuration';
 import { ConfigService } from '@nestjs/config';
 import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
 import { configureBackendApplication, createBackendAdapter } from '../../apps/backend/src/bootstrap';
-import { DRIZZLE_CONNECTION } from '../../apps/backend/src/common/drizzle/drizzle.provider';
 import { assertTestDatabaseOwned } from './database';
 
 export interface TestApp {
   app: NestFastifyApplication;
+  routes: ReadonlySet<string>;
   request: ReturnType<typeof supertest.agent>;
   close: () => Promise<void>;
 }
@@ -24,7 +24,9 @@ export async function getTestApp(): Promise<TestApp> {
   await assertTestDatabaseOwned();
   // Delay AppModule/config evaluation until the test infrastructure has been verified.
   const { AppModule } = await import('../../apps/backend/src/app.module');
-  const module = await Test.createTestingModule({ imports: [AppModule] }).compile();
+  const module = await Test.createTestingModule({
+    imports: [AppModule.register(loadConfiguration('backend'))],
+  }).compile();
   const configService = module.get(ConfigService);
   const authConfiguration = resolveAuthConfiguration((key) => configService.get<unknown>(key));
   const app = module.createNestApplication<NestFastifyApplication>(
@@ -34,19 +36,21 @@ export async function getTestApp(): Promise<TestApp> {
       autoFlushLogs: true,
     },
   );
-  // The production pool has no lifecycle owner yet (M5). The disposable fixture
-  // must explicitly release its own pool rather than forcing Jest to exit.
-  const database = app.get<{ $client: Pool }>(DRIZZLE_CONNECTION);
-
   async function close(): Promise<void> {
     try {
       await app.close();
     } finally {
-      await database.$client.end();
       cached = null;
     }
   }
 
+  const routes = new Set<string>();
+  app
+    .getHttpAdapter()
+    .getInstance()
+    .addHook('onRoute', ({ method, url }) => {
+      for (const verb of Array.isArray(method) ? method : [method]) routes.add(verb + ' ' + url);
+    });
   try {
     await configureBackendApplication(app);
     await app.init();
@@ -58,6 +62,7 @@ export async function getTestApp(): Promise<TestApp> {
 
   const testApp: TestApp = {
     app,
+    routes,
     request: supertest.agent(app.getHttpServer()),
     close,
   };

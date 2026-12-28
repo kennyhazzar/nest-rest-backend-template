@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { Metadata, status } from '@grpc/grpc-js';
 import { Logger } from '@nestjs/common';
 import { CommandBus } from '@nestjs/cqrs';
+import { ConfigService } from '@nestjs/config';
 import { RpcException } from '@nestjs/microservices';
 import { AUTH_RPC_METADATA_KEY } from '@libs/contracts/auth';
 import { authTestConfiguration } from '../../../../../../test/unit/auth-core.fixture';
@@ -15,7 +16,8 @@ describe('Authenticated, validated and normalized auth RPC boundary', () => {
     const controller = new AuthGrpcController(commands as unknown as CommandBus, config);
     const metadata = new Metadata();
     metadata.set(AUTH_RPC_METADATA_KEY, config.getOrThrow<string>('grpc.authService.sharedSecret'));
-    return { controller, commands, metadata };
+    const call = { cancelled: false, getDeadline: () => Date.now() + 5000, getAuthContext: () => ({}) };
+    return { controller, commands, metadata, call };
   }
   const login = { email: 'unit@example.test', password: 'unit-password', requestIp: '', userAgent: '' };
 
@@ -29,62 +31,128 @@ describe('Authenticated, validated and normalized auth RPC boundary', () => {
 
   it('rejects duplicate or incorrect caller credentials', async () => {
     const f = fixture();
+    const [secret] = f.metadata.get(AUTH_RPC_METADATA_KEY);
+    const binary = new Metadata();
+    jest.spyOn(binary, 'get').mockReturnValue([Buffer.from(String(secret))]);
+    await expect(f.controller.login(login, binary, f.call)).rejects.toMatchObject({
+      error: { code: status.UNAUTHENTICATED },
+    });
     f.metadata.add(AUTH_RPC_METADATA_KEY, 'incorrect');
-    await expect(f.controller.login(login, f.metadata)).rejects.toBeInstanceOf(RpcException);
+    await expect(f.controller.login(login, f.metadata, f.call)).rejects.toBeInstanceOf(RpcException);
+    f.metadata.set(AUTH_RPC_METADATA_KEY, String(secret) + ', second');
+    await expect(f.controller.login(login, f.metadata, f.call)).rejects.toBeInstanceOf(RpcException);
     f.metadata.set(AUTH_RPC_METADATA_KEY, 'incorrect');
-    await expect(f.controller.login(login, f.metadata)).rejects.toBeInstanceOf(RpcException);
+    await expect(f.controller.login(login, f.metadata, f.call)).rejects.toBeInstanceOf(RpcException);
+    expect(f.commands.execute).not.toHaveBeenCalled();
+  });
+
+  it('keeps post-admission exceptions from impersonating a pre-dispatch validation failure', async () => {
+    const f = fixture();
+    jest.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
+    f.commands.execute.mockRejectedValueOnce(
+      new RpcException({ code: status.INVALID_ARGUMENT, message: 'AUTH_RPC_INVALID_INPUT' }),
+    );
+    await expect(f.controller.refreshTokens({ refreshToken: 'unit' }, f.metadata, f.call)).rejects.toMatchObject({
+      error: { code: status.INTERNAL, message: 'AUTH_OPERATION_FAILED' },
+    });
+  });
+
+  it('refuses missing, infinite, excessive and expired deadlines or a cancelled call before admission', async () => {
+    const f = fixture();
+    for (const deadline of [Infinity, NaN, new Date(Date.now() + 20_000), Date.now() - 1]) {
+      await expect(
+        f.controller.login(login, f.metadata, { ...f.call, getDeadline: () => deadline }),
+      ).rejects.toMatchObject({ error: { code: status.DEADLINE_EXCEEDED } });
+    }
+    await expect(f.controller.login(login, f.metadata)).rejects.toMatchObject({
+      error: { code: status.DEADLINE_EXCEEDED },
+    });
+    await expect(f.controller.login(login, f.metadata, { ...f.call, cancelled: true })).rejects.toMatchObject({
+      error: { code: status.CANCELLED },
+    });
+    expect(f.commands.execute).not.toHaveBeenCalled();
+  });
+
+  it('requires an authenticated TLS peer when client trust is configured', async () => {
+    const f = fixture();
+    const config = authTestConfiguration();
+    const secured = new ConfigService({
+      host: config.get('host'),
+      jwt: config.get('jwt'),
+      captcha: config.get('captcha'),
+      grpc: {
+        authService: {
+          sharedSecret: config.get('grpc.authService.sharedSecret'),
+          tls: { clientDnsName: 'backend.local.test' },
+        },
+      },
+    });
+    f.metadata.set(AUTH_RPC_METADATA_KEY, config.getOrThrow<string>('grpc.authService.sharedSecret'));
+    const controller = new AuthGrpcController(f.commands as unknown as CommandBus, secured);
+    await expect(controller.login(login, f.metadata, f.call)).rejects.toMatchObject({
+      error: { code: status.UNAUTHENTICATED },
+    });
+    await expect(
+      controller.login(login, f.metadata, { ...f.call, getAuthContext: () => ({ transportSecurityType: 'ssl' }) }),
+    ).rejects.toMatchObject({ error: { code: status.UNAUTHENTICATED } });
     expect(f.commands.execute).not.toHaveBeenCalled();
   });
 
   it('accepts omitted optional proto metadata without accepting supplied nonstrings', async () => {
     const f = fixture();
-    await f.controller.login({ email: login.email, password: login.password }, f.metadata);
-    await f.controller.refreshTokens({ refreshToken: 'unit' }, f.metadata);
+    await f.controller.login({ email: login.email, password: login.password }, f.metadata, f.call);
+    await f.controller.refreshTokens({ refreshToken: 'unit' }, f.metadata, f.call);
     expect(f.commands.execute).toHaveBeenCalledTimes(2);
-    await expect(f.controller.login({ ...login, userAgent: 1 as unknown as string }, f.metadata)).rejects.toMatchObject(
-      {
-        error: { code: status.INVALID_ARGUMENT, message: 'AUTH_RPC_INVALID_INPUT' },
-      },
-    );
+    await expect(
+      f.controller.login({ ...login, userAgent: 1 as unknown as string }, f.metadata, f.call),
+    ).rejects.toMatchObject({
+      error: { code: status.INVALID_ARGUMENT, message: 'AUTH_RPC_INVALID_INPUT' },
+    });
   });
 
   it('validates direct RPC email/password/metadata before dispatch', async () => {
     const f = fixture();
-    await expect(f.controller.login({ ...login, password: 'x'.repeat(129) }, f.metadata)).rejects.toMatchObject({
-      error: { code: status.INVALID_ARGUMENT, message: 'AUTH_RPC_INVALID_INPUT' },
-    });
-    await expect(f.controller.login({ ...login, email: 'invalid' }, f.metadata)).rejects.toBeInstanceOf(RpcException);
+    await expect(f.controller.login({ ...login, password: 'x'.repeat(129) }, f.metadata, f.call)).rejects.toMatchObject(
+      {
+        error: { code: status.INVALID_ARGUMENT, message: 'AUTH_RPC_INVALID_INPUT' },
+      },
+    );
+    await expect(f.controller.login({ ...login, email: 'invalid' }, f.metadata, f.call)).rejects.toBeInstanceOf(
+      RpcException,
+    );
     expect(f.commands.execute).not.toHaveBeenCalled();
   });
 
   it('dispatches every supported method with authenticated metadata', async () => {
     const f = fixture();
     const userId = randomUUID();
-    await f.controller.login(login, f.metadata);
-    await f.controller.refreshTokens({ refreshToken: 'unit', requestIp: '', userAgent: '' }, f.metadata);
-    await f.controller.logout({ refreshToken: 'unit' }, f.metadata);
-    await f.controller.forgotPassword({ email: login.email }, f.metadata);
-    await f.controller.resetPassword({ token: 'a'.repeat(64), newPassword: 'unit-new-password' }, f.metadata);
+    await f.controller.login(login, f.metadata, f.call);
+    await f.controller.refreshTokens({ refreshToken: 'unit', requestIp: '', userAgent: '' }, f.metadata, f.call);
+    await f.controller.logout({ refreshToken: 'unit' }, f.metadata, f.call);
+    await f.controller.forgotPassword({ email: login.email }, f.metadata, f.call);
+    await f.controller.resetPassword({ token: 'a'.repeat(64), newPassword: 'unit-new-password' }, f.metadata, f.call);
     await f.controller.changePassword(
       { userId, accessToken: 'unit', currentPassword: 'old', newPassword: 'unit-new-password' },
       f.metadata,
+      f.call,
     );
-    await f.controller.logoutAll({ userId, accessToken: 'unit' }, f.metadata);
+    await f.controller.logoutAll({ userId, accessToken: 'unit' }, f.metadata, f.call);
     expect(f.commands.execute).toHaveBeenCalledTimes(7);
   });
 
   it('rejects invalid direct RPC shapes on each remaining method', async () => {
     const f = fixture();
     const failures = [
-      f.controller.refreshTokens({ refreshToken: '', requestIp: '', userAgent: '' }, f.metadata),
-      f.controller.logout({ refreshToken: '' }, f.metadata),
-      f.controller.forgotPassword({ email: 'invalid' }, f.metadata),
-      f.controller.resetPassword({ token: 'bad', newPassword: 'unit-new-password' }, f.metadata),
+      f.controller.refreshTokens({ refreshToken: '', requestIp: '', userAgent: '' }, f.metadata, f.call),
+      f.controller.logout({ refreshToken: '' }, f.metadata, f.call),
+      f.controller.forgotPassword({ email: 'invalid' }, f.metadata, f.call),
+      f.controller.resetPassword({ token: 'bad', newPassword: 'unit-new-password' }, f.metadata, f.call),
       f.controller.changePassword(
         { userId: 'invalid', accessToken: 'unit', currentPassword: 'old', newPassword: 'unit-new-password' },
         f.metadata,
+        f.call,
       ),
-      f.controller.logoutAll({ userId: randomUUID(), accessToken: '' }, f.metadata),
+      f.controller.logoutAll({ userId: randomUUID(), accessToken: '' }, f.metadata, f.call),
     ];
     for (const promise of failures) await expect(promise).rejects.toBeInstanceOf(RpcException);
     expect(f.commands.execute).not.toHaveBeenCalled();
@@ -96,7 +164,7 @@ describe('Authenticated, validated and normalized auth RPC boundary', () => {
     f.commands.execute.mockRejectedValue(
       new Error('raw database values', { cause: { code: '23514', detail: 'raw parameters' } }),
     );
-    await expect(f.controller.forgotPassword({ email: login.email }, f.metadata)).rejects.toMatchObject({
+    await expect(f.controller.forgotPassword({ email: login.email }, f.metadata, f.call)).rejects.toMatchObject({
       error: { code: status.INTERNAL, message: 'AUTH_PERSISTENCE_FAILURE' },
     });
     expect(log).toHaveBeenCalledWith('AUTH_PERSISTENCE_FAILURE');
@@ -107,7 +175,7 @@ describe('Authenticated, validated and normalized auth RPC boundary', () => {
     const f = fixture();
     const log = jest.spyOn(Logger.prototype, 'error').mockImplementation(() => {});
     f.commands.execute.mockRejectedValue(new Error('raw operation details'));
-    await expect(f.controller.login(login, f.metadata)).rejects.toMatchObject({
+    await expect(f.controller.login(login, f.metadata, f.call)).rejects.toMatchObject({
       error: { code: status.INTERNAL, message: 'AUTH_OPERATION_FAILED' },
     });
     expect(log).toHaveBeenCalledWith('AUTH_OPERATION_FAILED');

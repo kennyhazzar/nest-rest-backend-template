@@ -1,4 +1,5 @@
 import { Module, OnModuleInit } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { UsersModule } from '../users/users.module';
 import { MigrationService } from './migration.service';
 import { UserSeedService } from './user-seed.service';
@@ -10,8 +11,12 @@ import { NotificationTemplateSeedService } from './notification-template-seed.se
   providers: [MigrationService, UserSeedService, RolesSeedService, NotificationTemplateSeedService],
 })
 export class MigrationModule implements OnModuleInit {
-  constructor(private readonly service: MigrationService) {}
+  constructor(
+    private readonly service: MigrationService,
+    private readonly config: ConfigService,
+  ) {}
   async onModuleInit(): Promise<void> {
-    await this.service.migrateAndSeed();
+    // Production reconciles the initialized catalog before Nest starts any workers.
+    if (this.config.getOrThrow('host.environment') !== 'production') await this.service.migrateAndSeed();
   }
 }

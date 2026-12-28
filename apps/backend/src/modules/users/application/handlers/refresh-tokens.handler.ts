@@ -12,10 +12,13 @@ export class RefreshTokensHandler implements ICommandHandler<RefreshTokensComman
   constructor(private readonly authGateway: AuthGatewayPort) {}
 
   async execute(command: RefreshTokensCommand): Promise<AuthTokenPair> {
-    const result = await this.authGateway.refreshTokens({
-      refreshToken: command.refreshToken,
-      ...command.metadata,
-    });
+    const result = await this.authGateway.refreshTokens(
+      {
+        refreshToken: command.refreshToken,
+        ...command.metadata,
+      },
+      command.context,
+    );
 
     if (!result.success) {
       this.logger.warn(`Refresh token rotation rejected: reason=${result.failureReason}`);

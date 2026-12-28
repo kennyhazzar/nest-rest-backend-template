@@ -1,4 +1,4 @@
-import { Processor, WorkerHost } from '@nestjs/bullmq';
+import { OnWorkerEvent, Processor, WorkerHost } from '@nestjs/bullmq';
 import { Logger, OnApplicationBootstrap } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { DelayedError, Job } from 'bullmq';
@@ -16,6 +16,11 @@ export class MailProcessor extends WorkerHost implements OnApplicationBootstrap 
     private readonly config: ConfigService,
   ) {
     super();
+  }
+
+  @OnWorkerEvent('error')
+  onWorkerError(): void {
+    this.logger.error('DELIVERY_WORKER_UNAVAILABLE');
   }
 
   async onApplicationBootstrap(): Promise<void> {

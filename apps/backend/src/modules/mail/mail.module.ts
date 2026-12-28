@@ -52,7 +52,8 @@ const QueryHandlers = [
 
 @Global()
 @Module({
-  imports: [CqrsModule, BullModule.registerQueue({ name: 'mail-v2' })],
+  // Register processor discovery only. MailQueuePublisher owns the producer, with its own ACL and deadline.
+  imports: [CqrsModule, BullModule.registerQueue()],
   providers: [
     {
       provide: MailRepository,

@@ -26,7 +26,7 @@ HTTP presentation centralizes credential source, signed/bound CSRF proof, exact 
 
 SID-less legacy access tokens cannot be mapped to an individual device's session. A maintenance cutover explicitly invalidates legacy sessions and reset links, retains historical rows and converts bearer columns to digests. Both services and configuration deploy together; mixed old/new rolling operation is unsupported. Duplicate legacy refresh secrets fail preflight without automatic deletion. See [deployment and client migration](../authentication.md).
 
-Already admitted business requests may finish after a later revocation; no retroactive cancellation is promised. PostgreSQL unavailability fails authentication closed. Strict replay policy can inconvenience legitimate concurrent browser clients. Shared metadata secrets require protection and rotation; plaintext gRPC does not hide them.
+Already admitted business requests may finish after a later revocation; no retroactive cancellation is promised. PostgreSQL unavailability fails authentication closed. Strict replay policy can inconvenience legitimate concurrent browser clients. Production protects the shared metadata secret with [mutual TLS](0020-auth-rpc-identity.md). A lost reply can still follow a successful rotation. Follow the [indeterminate result procedure](0021-auth-rpc-outcomes.md).
 
 Dormant magic-link code is not activated as a new authentication method. Global migration-runner locking/tracking crash recovery, seeding, durable mail delivery/outbox, general logging/transport lifecycle, pool recovery and dependency packaging remain separate work. The component coverage floor is not the independent 85% coverage objective.
 

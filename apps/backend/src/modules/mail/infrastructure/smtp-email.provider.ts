@@ -88,6 +88,7 @@ export class SmtpEmailProvider extends EmailProvider implements OnModuleDestroy 
       port: this.config.port,
       secure: this.config.secure,
       requireTLS: this.config.requireTLS,
+      tls: this.config.tls,
       auth: this.config.auth,
       pool: false,
       connectionTimeout: this.config.connectionTimeoutMs,

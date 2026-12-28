@@ -1,3 +1,4 @@
+role: backend
 log:
   level: info
   colorize: false
@@ -7,21 +8,15 @@ settings:
   locale: en-US
   country: US
 
-admin:
-  email: ${ADMIN_EMAIL:?ADMIN_EMAIL is required}
-  password: ${ADMIN_PASSWORD:?ADMIN_PASSWORD is required}
-
 host:
-  hostname: 0.0.0.0
+  hostname: 127.0.0.1
   port: 3000
   origin: https://yourdomain.com
   environment: production
-  trustedProxies: false # Configure only explicit ingress IPs/CIDRs; never trust arbitrary forwarded headers
+  trustedProxies: [127.0.0.1] # Configure only explicit ingress IPs/CIDRs; never trust arbitrary forwarded headers
 
 swagger:
-  enabled: true
-  user: ${SWAGGER_USER:?SWAGGER_USER is required}
-  password: ${SWAGGER_PASSWORD:?SWAGGER_PASSWORD is required}
+  enabled: false
 
 # CORS configuration
 cors:
@@ -41,6 +36,7 @@ cors:
     - X-Requested-With
     - X-CSRF-Token
     - X-Auth-Transport
+    - X-Request-Id
 
 database:
   username: ${POSTGRES_USER:?POSTGRES_USER is required}
@@ -54,12 +50,37 @@ database:
   poolMax: ${POSTGRES_POOL_MAX:-10}
 
 redis:
-  host: ${REDIS_HOST:?REDIS_HOST is required}
-  port: ${REDIS_PORT:-6379}
-  password: ${REDIS_PASSWORD:-}
+  worker:
+    host: ${REDIS_HOST:?required}
+    port: ${REDIS_PORT:-6379}
+    username: ${REDIS_WORKER_USERNAME:?required}
+    password: ${REDIS_WORKER_PASSWORD:?required}
+    tls: true
+    # caFile: /run/secrets/template/redis-ca.crt
+  publisher:
+    host: ${REDIS_HOST:?required}
+    port: ${REDIS_PORT:-6379}
+    username: ${REDIS_PUBLISHER_USERNAME:?required}
+    password: ${REDIS_PUBLISHER_PASSWORD:?required}
+    tls: true
+    # caFile: /run/secrets/template/redis-ca.crt
+  captcha:
+    host: ${REDIS_HOST:?required}
+    port: ${REDIS_PORT:-6379}
+    username: ${REDIS_CAPTCHA_USERNAME:?required}
+    password: ${REDIS_CAPTCHA_PASSWORD:?required}
+    tls: true
+    # caFile: /run/secrets/template/redis-ca.crt
 
-# Rate limiting
 throttle:
+  namespace: ${QUOTA_NAMESPACE:?required}
+  redis:
+    host: ${QUOTA_HOST:?required}
+    port: ${QUOTA_PORT:-6379}
+    username: ${QUOTA_USERNAME:?required}
+    password: ${QUOTA_PASSWORD:?required}
+    tls: true
+    # caFile: /run/secrets/template/redis-ca.crt
   ttl: 60000 # 60 seconds
   limit: 100 # Max requests per TTL
 
@@ -77,10 +98,13 @@ jwt:
 security:
   encryptionKey: ${APP_ENCRYPTION_KEY:?APP_ENCRYPTION_KEY is required}
 
-# apps/auth-service: gRPC port it binds to, and the address apps/backend dials to reach it
 grpc:
   authService:
-    port: 50051
+    deadlineMs: 5000
+    tls:
+      caFile: /run/secrets/template/auth-server-ca.crt
+      certFile: /run/secrets/template/backend-client.crt
+      keyFile: /run/secrets/template/backend-client.key
     sharedSecret: ${AUTH_RPC_SECRET:?AUTH_RPC_SECRET must be a random secret of at least 32 bytes}
     url: ${AUTH_SERVICE_GRPC_URL:-auth-service:50051}
 
@@ -173,16 +197,6 @@ s3:
   endpoint: ${S3_ENDPOINT:?S3_ENDPOINT is required}
   forcePathStyle: ${S3_FORCE_PATH_STYLE:-false}
   signedUrlExpires: ${S3_SIGNED_URL_EXPIRES:-604800}
-
-# Graylog logging (optional)
-# graylog:
-#   host: graylog.yourdomain.com
-#   port: 12201
-#   protocol: tcp
-#   facility: backend-production
-#   compression: true
-#   maxChunkSize: 8192
-#   enabled: true
 
 # Product history in days. Replay/proof eligibility and security minimums also apply.
 retention:

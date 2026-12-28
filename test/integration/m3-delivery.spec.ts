@@ -36,6 +36,7 @@ import { MailSubmissionDrizzle } from '@/modules/mail/infrastructure/mail-submis
 import { jobId, mailJob, retryDelaysMs } from '@/modules/mail/infrastructure/delivery-outcome';
 import { applyOperatorRequest, operatorLogin } from '@/modules/mail/infrastructure/operator';
 import { operatorConnection } from '@/modules/mail/infrastructure/operator-cli';
+import { grantFixtureOperator } from '../infrastructure/pg-grants.cjs';
 import { purgeLegacyQueues } from '@/modules/mail/infrastructure/legacy-queue-purge';
 import { MailTemplateType } from '@/modules/mail/domain';
 import { UserRepositoryDrizzle } from '@/modules/users/infrastructure/repositories/drizzle/user-repository.drizzle';
@@ -498,17 +499,22 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
       expectedCycle: 1,
       expectedGeneration: event.generation,
     };
-    await expect(applyOperatorRequest(plain, deploymentUser, vault, rearm)).rejects.toThrow('operator_forbidden');
+    await expect(applyOperatorRequest(plain, deploymentUser, deploymentUser, vault, rearm)).rejects.toThrow(
+      'operator_forbidden',
+    );
     const name = 'm3_op_' + randomBytes(8).toString('hex'),
       password = randomBytes(32).toString('hex');
     // The runner owns this whole ephemeral PostgreSQL cluster. No shared/service role is ever granted membership.
-    await postgres.query('CREATE ROLE m3_delivery_operator NOLOGIN');
     await postgres.query('CREATE ROLE ' + name + " LOGIN PASSWORD '" + password + "'");
-    await postgres.query('GRANT m3_delivery_operator TO ' + name);
-    await postgres.query('GRANT SELECT,INSERT,UPDATE,DELETE ON ALL TABLES IN SCHEMA public TO ' + name);
-    await postgres.query('GRANT USAGE ON ALL SEQUENCES IN SCHEMA public TO ' + name);
+    const control = await postgres.connect();
+    try {
+      await grantFixtureOperator(control, name);
+    } finally {
+      control.release();
+    }
     const individual = new Pool({ ...parseTestDsn(), user: name, password, max: 3 });
-    const asOperator = (input: unknown) => applyOperatorRequest(drizzle(individual), deploymentUser, vault, input);
+    const asOperator = (input: unknown) =>
+      applyOperatorRequest(drizzle(individual), deploymentUser, name, vault, input);
     try {
       // The DSN and all credentials belong to this runner. Verify the resolved client and actual session role.
       const current = parseTestDsn();
@@ -523,18 +529,29 @@ describe('M3 transactional delivery on owned PostgreSQL and Redis', () => {
       misleading.username = 'unrelated';
       for (const uri of [undefined, baseURL.href, misleading.href]) {
         const settings = new ConfigService({
+          host: { environment: 'test' },
           database: { host: current.host, port: current.port, db: current.database, username: deploymentUser, uri },
         });
         const scoped = operatorConnection(settings, baseURL.href);
         try {
           await scoped.client.connect();
+          await scoped.verify();
           const actual = await scoped.client.query('SELECT current_database() AS database,session_user AS login');
           expect(actual.rows[0].database === current.database && actual.rows[0].login === name).toBe(true);
-          expect(await operatorLogin(drizzle(scoped.client), scoped.serviceAccount)).toBe(name);
+          const personal = drizzle(scoped.client);
+          expect(await operatorLogin(personal, scoped.serviceAccount, scoped.expectedActor)).toBe(name);
+          await expect(applyOperatorRequest(personal, deploymentUser, 'unrelated', vault, rearm)).rejects.toThrow(
+            'operator_forbidden',
+          );
+          await scoped.client.query('SET ROLE m3_delivery_operator');
+          await expect(applyOperatorRequest(personal, deploymentUser, name, vault, rearm)).rejects.toThrow(
+            'operator_forbidden',
+          );
         } finally {
           await scoped.client.end();
         }
       }
+      await expect(asOperator({ ...rearm, action: ['close_case'] })).rejects.toThrow('invalid_operator_request');
       await expect(asOperator({ ...rearm, actor: name })).rejects.toThrow('invalid_operator_request');
       await expect(asOperator({ ...rearm, expectedGeneration: 10 })).rejects.toThrow('operator_stale');
       await asOperator(rearm);

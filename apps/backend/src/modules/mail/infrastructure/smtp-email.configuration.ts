@@ -1,4 +1,6 @@
 import { ConfigService } from '@nestjs/config';
+import type { ConnectionOptions } from 'node:tls';
+import { tlsOptions } from '@libs/common/tls-material.cjs';
 import { containsEmailHeaderControls, isEmailAddress } from '../application/email-message.validation';
 
 export interface SmtpEmailConfiguration {
@@ -6,6 +8,7 @@ export interface SmtpEmailConfiguration {
   readonly port: number;
   readonly secure: boolean;
   readonly requireTLS: boolean;
+  readonly tls?: ConnectionOptions;
   readonly from: string;
   readonly auth?: { readonly user: string; readonly pass: string };
   readonly connectionTimeoutMs: number;
@@ -37,7 +40,10 @@ export function readSmtpEmailConfiguration(config: ConfigService): SmtpEmailConf
     return value as boolean;
   };
   const secure = boolean('secure', port === 465);
-  const requireTLS = boolean('requireTLS', config.get<unknown>('host.environment') === 'production' && !secure);
+  const production = config.get<unknown>('host.environment') === 'production';
+  const requireTLS = boolean('requireTLS', production && !secure);
+  const caFile = config.get<string>('mailer.caFile');
+  if ((production || caFile !== undefined) && !secure && !requireTLS) invalid('requireTLS');
   const from = config.get<unknown>('mailer.from');
   if (!isEmailAddress({ address: from })) invalid('from');
   const user = config.get<unknown>('mailer.user');
@@ -58,6 +64,7 @@ export function readSmtpEmailConfiguration(config: ConfigService): SmtpEmailConf
     port: port as number,
     secure,
     requireTLS,
+    tls: production || caFile !== undefined ? tlsOptions(host as string, caFile) : undefined,
     from: from as string,
     auth,
     connectionTimeoutMs: timeout('connectionTimeoutMs', 5000),

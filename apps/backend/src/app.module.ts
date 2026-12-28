@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { DynamicModule, Module } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { LoggerModule } from 'nestjs-pino';
 import { ConfigModule, ConfigService } from '@nestjs/config';
@@ -20,16 +20,10 @@ import { AdminModule } from './modules/admin/admin.module';
 import { RetentionModule } from './modules/retention/retention.module';
 import { CaptchaModule } from './modules/captcha/captcha.module';
 import { I18nModule } from './i18n';
-import { loadConfiguration } from './config/configuration';
 import { CsrfGuard } from './guards/csrf.guard';
 
 @Module({
   imports: [
-    ConfigModule.forRoot({
-      isGlobal: true,
-      envFilePath: ['.env.local', '.env', 'docker/.env'],
-      load: [loadConfiguration],
-    }),
     LoggerModule.forRootAsync({ useFactory: LoggerModuleOptions, inject: [ConfigService] }),
 
     I18nModule,
@@ -72,4 +66,18 @@ import { CsrfGuard } from './guards/csrf.guard';
     },
   ],
 })
-export class AppModule {}
+export class AppModule {
+  static register(snapshot: Record<string, unknown>): DynamicModule {
+    return {
+      module: AppModule,
+      imports: [
+        ConfigModule.forRoot({
+          isGlobal: true,
+          ignoreEnvFile: true,
+          skipProcessEnv: true,
+          load: [() => snapshot],
+        }),
+      ],
+    };
+  }
+}

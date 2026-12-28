@@ -2,6 +2,7 @@ import { Inject, Injectable } from '@nestjs/common';
 import { createHash } from 'node:crypto';
 import { eq, sql } from 'drizzle-orm';
 import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
+import { catalogVersion as CATALOG_VERSION } from '@libs/database/schema-head.cjs';
 import { DRIZZLE_CONNECTION } from '@/common/drizzle/drizzle.provider';
 import * as schema from '@/common/drizzle/schema';
 import { UserSeedService } from './user-seed.service';
@@ -10,7 +11,7 @@ import { NotificationTemplateSeedService, notificationDefaults } from './notific
 import { mailTemplateDefaults } from '@/modules/mail/infrastructure/services/template-seed.service';
 import { rolePermissionsConfig, rolesConfig } from './configs/roles.config';
 
-const CATALOG_VERSION = 1;
+type SeedMode = 'local' | 'install' | 'restart';
 const CATALOG_SHA256 = '6097a836f080a37a5e46eea0bce46d487144f8dc95a7f323903d1da6d328aea0';
 
 @Injectable()
@@ -22,9 +23,9 @@ export class MigrationService {
     private readonly templates: NotificationTemplateSeedService,
   ) {}
 
-  async migrateAndSeed(): Promise<void> {
+  async migrateAndSeed(mode: SeedMode = 'local'): Promise<void> {
     try {
-      await this.applyCatalog();
+      await this.applyCatalog(mode);
       return;
     } catch (error) {
       if (error instanceof Error && /^(?:BOOTSTRAP_[A-Z_]+|SEED_[A-Z_]+|admin\.passwordWeak)$/.test(error.message))
@@ -34,7 +35,7 @@ export class MigrationService {
     throw new Error('SEED_WRITE_FAILED');
   }
 
-  private async applyCatalog(): Promise<void> {
+  private async applyCatalog(mode: SeedMode): Promise<void> {
     const bytes = JSON.stringify([
       CATALOG_VERSION,
       rolesConfig,
@@ -47,11 +48,15 @@ export class MigrationService {
     const [snapshot] = await this.db.select({ mode: state.mode }).from(state).where(eq(state.id, true));
     if (!snapshot) throw new Error('SEED_STATE_MISSING');
     // Argon2 runs outside the transaction. Recheck provenance after obtaining the singleton lock.
-    const candidate = await this.users.prepare(snapshot.mode === 'fresh_pending');
+    if (mode === 'restart' && snapshot.mode !== 'initialized') throw new Error('SEED_STATE_INVALID');
+    const candidate = await this.users.prepare(snapshot.mode === 'fresh_pending', mode === 'install');
     await this.db.transaction(async (tx) => {
       await tx.execute(sql`SET LOCAL lock_timeout='5s'`);
       const [current] = await tx.select().from(state).where(eq(state.id, true)).for('update');
       if (!current || current.catalogVersion > CATALOG_VERSION) throw new Error('SEED_CATALOG_INCOMPATIBLE');
+      if (mode === 'restart' && (current.mode !== 'initialized' || current.catalogVersion !== CATALOG_VERSION))
+        throw new Error('SEED_CATALOG_INCOMPATIBLE');
+      if (mode === 'install' && snapshot.mode !== current.mode) throw new Error('SEED_STATE_CHANGED');
       const fresh = current.mode === 'fresh_pending';
       if (fresh) {
         await tx.execute(sql`LOCK TABLE "user",user_role,role_permission,mail_template,notification_template,
@@ -67,6 +72,9 @@ export class MigrationService {
       await this.roles.apply(tx, fresh);
       await this.users.apply(tx, fresh ? candidate : undefined);
       // Version-one defaults missing on an upgraded installation can represent an intentional deletion.
+      // A working login can restore missing catalog grants disabled, never initialize
+      // the singleton, create an administrator, or recreate historic templates.
+      if (mode === 'restart') return;
       await this.templates.apply(tx, fresh ? 0 : Math.max(1, current.catalogVersion));
       await tx
         .update(state)

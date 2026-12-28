@@ -1,5 +1,5 @@
 import type { Observable } from 'rxjs';
-import type { Metadata } from '@grpc/grpc-js';
+import type { CallOptions, Metadata } from '@grpc/grpc-js';
 import type {
   ChangePasswordFailureReason,
   LoginFailureReason,
@@ -90,16 +90,19 @@ export interface ChangePasswordResponse {
   failureReason: ChangePasswordFailureReason | '';
 }
 
-/**
- * Shape of the gRPC client stub as seen by apps/backend (via `ClientGrpc.getService<AuthServiceGrpcClient>`).
- * Every method returns an Observable, per @nestjs/microservices' gRPC client convention.
- */
+/** Transport arguments stay outside the protobuf messages. */
+type Unary<Request, Response> = (
+  request: Request,
+  metadata: Metadata,
+  options: CallOptions & { deadline: Date },
+) => Observable<Response>;
+
 export interface AuthServiceGrpcClient {
-  login(request: LoginRequest, metadata?: Metadata): Observable<LoginResponse>;
-  refreshTokens(request: RefreshTokensRequest, metadata?: Metadata): Observable<RefreshTokensResponse>;
-  logout(request: LogoutRequest, metadata?: Metadata): Observable<LogoutResponse>;
-  forgotPassword(request: ForgotPasswordRequest, metadata?: Metadata): Observable<ForgotPasswordResponse>;
-  resetPassword(request: ResetPasswordRequest, metadata?: Metadata): Observable<ResetPasswordResponse>;
-  changePassword(request: ChangePasswordRequest, metadata?: Metadata): Observable<ChangePasswordResponse>;
-  logoutAll(request: LogoutAllRequest, metadata?: Metadata): Observable<LogoutAllResponse>;
+  login: Unary<LoginRequest, LoginResponse>;
+  refreshTokens: Unary<RefreshTokensRequest, RefreshTokensResponse>;
+  logout: Unary<LogoutRequest, LogoutResponse>;
+  forgotPassword: Unary<ForgotPasswordRequest, ForgotPasswordResponse>;
+  resetPassword: Unary<ResetPasswordRequest, ResetPasswordResponse>;
+  changePassword: Unary<ChangePasswordRequest, ChangePasswordResponse>;
+  logoutAll: Unary<LogoutAllRequest, LogoutAllResponse>;
 }

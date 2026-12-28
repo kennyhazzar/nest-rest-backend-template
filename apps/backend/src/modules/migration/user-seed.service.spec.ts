@@ -1,5 +1,4 @@
 import { ConfigService } from '@nestjs/config';
-import { PasswordService } from '@libs/auth/password.service';
 import { UserSeedService } from './user-seed.service';
 
 describe('administrator bootstrap input', () => {
@@ -7,7 +6,7 @@ describe('administrator bootstrap input', () => {
     const hashPassword = jest.fn().mockResolvedValue('test-hash');
     const config = new ConfigService({ admin: { email: 'seed@example.invalid', password } });
     return {
-      service: new UserSeedService(config, { hashPassword } as unknown as PasswordService),
+      service: new UserSeedService(config, { hashPassword }),
       hashPassword,
       config,
     };

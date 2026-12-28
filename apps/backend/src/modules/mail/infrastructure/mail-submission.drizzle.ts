@@ -38,7 +38,17 @@ export async function writeDirectMail(
   const body = canonicalJson({ context: input.context, subject: input.subject });
   const normalized = canonicalJson({ to: input.to, template: input.template, body });
   await lockIncomingEmail(tx, input.to);
-  const [account] = await tx.select().from(user).where(eq(user.email, input.to)).for('update');
+  const [account] = await tx
+    .select({
+      id: user.id,
+      blocked: user.blocked,
+      deletedAt: user.deletedAt,
+      notificationChannels: user.notificationChannels,
+      tokenVersion: user.tokenVersion,
+    })
+    .from(user)
+    .where(eq(user.email, input.to))
+    .for('update');
   const blocked =
     !!account &&
     (!!account.blocked || !!account.deletedAt || !channelsFor(account.notificationChannels).includes('email'));

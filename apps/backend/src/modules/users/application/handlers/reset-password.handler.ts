@@ -15,8 +15,8 @@ export class ResetPasswordHandler implements ICommandHandler<ResetPasswordComman
     private readonly eventBus: EventBus,
   ) {}
 
-  async execute({ token, newPassword }: ResetPasswordCommand): Promise<{ success: boolean }> {
-    const result = await this.authGateway.resetPassword({ token, newPassword });
+  async execute({ token, newPassword, context }: ResetPasswordCommand): Promise<{ success: boolean }> {
+    const result = await this.authGateway.resetPassword({ token, newPassword }, context);
 
     if (!result.success) {
       this.logger.warn(`Password reset rejected: reason=${result.failureReason}`);

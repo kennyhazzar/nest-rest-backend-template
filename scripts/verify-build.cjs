@@ -38,9 +38,21 @@ async function main() {
     { include: '../../../libs/contracts/auth/*.proto', outDir: 'dist/apps/auth-service/libs/contracts/auth' },
   ]);
 
+  const { loadPrograms } = require('../apps/backend/scripts/migration-executor.cjs');
+  const expected = loadPrograms(join(root, 'drizzle/migrations')).map(({ when, hash }) => ({ when, hash }));
   for (const app of ['backend', 'auth-service']) {
     const appRoot = join(root, 'dist', 'apps', app);
     requireFile(join(appRoot, 'apps', app, 'src', 'main.js'));
+    for (const name of [
+      'common/runtime-profile',
+      'common/tls-material',
+      'database/pg-policy',
+      'database/migration-history',
+    ]) {
+      require(requireFile(join(appRoot, 'libs', name + '.cjs')));
+    }
+    const head = require(requireFile(join(appRoot, 'libs/database/schema-head.cjs')));
+    assert.deepEqual(head.programs, expected);
     const contractModule = requireFile(join(appRoot, 'libs', 'contracts', 'auth', 'constants.js'));
     /** @type {{ resolveAuthProtoPath: () => string }} */
     const contract = require(contractModule);
@@ -57,6 +69,7 @@ async function main() {
   }
 
   const backendSource = join(root, 'dist', 'apps', 'backend', 'apps', 'backend', 'src');
+  requireFile(join(backendSource, 'modules/migration/bootstrap-cli.js'));
   for (const locale of ['en', 'ru']) {
     for (const namespace of ['common', 'notification', 'user', 'validation']) {
       const dictionary = requireFile(join(backendSource, 'i18n', locale, `${namespace}.json`));

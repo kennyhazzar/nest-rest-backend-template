@@ -2,7 +2,7 @@
 
 ## Fresh installations
 
-Give both applications the same PostgreSQL database, deployment-specific delivery keyring, CAPTCHA pepper and public pepper ID. Supply a dedicated lower-case CAPTCHA storage namespace and a bucket with versioning enabled. Store the keyring outside PostgreSQL. The backend image applies migrations before starting HTTP. The initial bootstrap installs roles, grants, administrator and templates in one transaction. Prepare CAPTCHA stock through the admin API before opening a login path that requires it.
+Give both applications the same PostgreSQL database, deployment-specific delivery keyring, CAPTCHA pepper and public pepper ID. Supply a dedicated lower-case CAPTCHA storage namespace and a bucket with versioning enabled. Store the keyring outside PostgreSQL. Production runs the [migration and bootstrap jobs](production-deployment.md) separately, before starting either application. The initial bootstrap installs roles, grants, administrator and templates in one transaction. Prepare CAPTCHA stock through the admin API before opening a login path that requires it.
 
 New migration files use the Drizzle journal and statement breakpoints. Write transactional SQL. PostgreSQL must accept the operations within the runner's transaction. Keep transaction control and operations such as concurrent index builds outside these files. Every migration commits its tracking row and schema changes together. The advisory lock is specific to the target database and survives individual migration commits. A busy runner can exit with `MIGRATION_BUSY`. Retry after the current owner finishes. On history, checksum or physical schema mismatch, keep writers closed, preserve the database and compare with a known backup. Manually inserting an inferred tracking row can replay a credential epoch change.
 
@@ -21,7 +21,7 @@ A restored broker must stay isolated from outgoing mail. SQL scrubbing and live 
 
 This procedure applies after the coordinated M3 upgrade. There is no new SQL migration, role grant, seed rewrite, queue purge or session invalidation. On a fresh installation bootstrap first. Check all seven template types. The four file fallbacks cover welcome, reset, notification and the dormant magic-link path. Contact and OAuth templates can lack a fallback while unused. Provide tested overrides before enabling them.
 
-Run the candidate from its own build or runtime image with the same `CONFIG_FILE` and separate secret-store supplied `M3_OPERATOR_DSN` described in [Operator commands](#operator-commands). Use a named non-superuser operator on the configured database. The check needs schema access and SELECT on the following columns in `public`.
+Run the candidate from its own build or runtime image with a dedicated check-only `CONFIG_FILE` and separate secret-store supplied `M3_OPERATOR_DSN` described in [Operator commands](#operator-commands). Use a named non-superuser operator on the configured database. The check needs schema access and SELECT on the following columns in `public`.
 
 | Table | Columns |
 | --- | --- |
@@ -62,6 +62,8 @@ The backend writes `mail-v2` jobs with a version, outbox event ID and generation
 Optional notifications default to in-app and email when the user has never chosen channels. Saving an empty list disables both. The preferences endpoint returns the effective channels. Mandatory recovery and account-lock messages require valid current security state. The in-app feed exposes visible events per user. Recheck the current authorization, recipient and recovery validity before addressing a delivery failure.
 
 ## Operator commands
+
+For production set both `APP_PROFILE` and `NODE_ENV` to `production`. Use an absolute path to the [operator profile](../config.production.operator.yaml.example). List all service logins. Supply only the action-specific fields shown there. The personal DSN contains an explicit user, password, host, port and database, without query or fragment. Set the CA in the database profile. Use the same DNS name as the configured endpoint. See the [grant procedure](postgres-roles.md).
 
 Use `node dist/apps/backend/apps/backend/src/modules/mail/infrastructure/operator-cli.js <request.json>` with `CONFIG_FILE` and a secret-store-supplied `M3_OPERATOR_DSN` for the configured database. Provision a distinct, named non-superuser LOGIN that belongs to the NOLOGIN role `m3_delivery_operator`, with the necessary table, sequence and schema privileges. The application service identity is ineligible. Restrict the input file to the operator. CLI output contains technical references. Record case evidence separately under controlled access.
 

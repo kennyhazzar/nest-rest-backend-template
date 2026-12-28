@@ -1,0 +1,16 @@
+role: bootstrap
+host:
+  environment: production
+
+database:
+  username: ${POSTGRES_USER:?POSTGRES_USER is required}
+  password: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+  host: ${POSTGRES_HOST:?POSTGRES_HOST is required}
+  port: ${POSTGRES_PORT:-5432}
+  ssl: true
+  db: ${POSTGRES_DB:?POSTGRES_DB is required}
+
+# Uncomment only on a fresh_pending installation. Remove after bootstrap.
+# admin:
+#   email: ${ADMIN_EMAIL:?required}
+#   password: ${ADMIN_PASSWORD:?required}

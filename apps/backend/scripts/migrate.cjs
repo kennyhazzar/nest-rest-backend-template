@@ -1,4 +1,5 @@
 const { Client } = require('pg');
+const { pgOptions, verifySession, environmentOf } = require('../../../libs/database/pg-policy.cjs');
 const path = require('node:path');
 const { loadConfig } = require('./load-config.cjs');
 const { runMigrations } = require('./migration-executor.cjs');
@@ -19,34 +20,21 @@ function argumentsForMigration(args) {
 async function main() {
   const root = process.cwd();
   const flags = argumentsForMigration(process.argv.slice(2));
-  const { database: db } = loadConfig(root);
-  const port = Number(db?.port);
-  if (
-    !db ||
-    ![db.host, db.db, db.username].every((v) => typeof v === 'string' && v.trim()) ||
-    !Number.isInteger(port) ||
-    port <= 0 ||
-    port > 65535 ||
-    db.password == null ||
-    !String(db.password).length ||
-    (db.ssl !== undefined && typeof db.ssl !== 'boolean')
-  )
+  const config = loadConfig();
+  let options;
+  try {
+    options = pgOptions(config.database, environmentOf(config), 'migrate');
+  } catch {
     throw new Error('MIGRATION_DATABASE_CONFIG_INVALID');
-  const client = new Client({
-    host: db.host,
-    port,
-    user: db.username,
-    password: String(db.password),
-    database: db.db,
-    ssl: db.ssl ? { rejectUnauthorized: false } : false,
-    connectionTimeoutMillis: 5000,
-    statement_timeout: 120000,
-    query_timeout: 125000,
-  });
+  }
+  const client = new Client(options);
   const stop = new AbortController();
+  /** @type {Promise<void>|undefined} */
+  let closing;
+  const close = () => (closing ??= client.end().catch(() => undefined));
   const abort = () => {
     stop.abort();
-    void client.end().catch(() => undefined);
+    void close();
   };
   const disconnected = () => stop.abort();
   process.once('SIGINT', abort);
@@ -54,9 +42,10 @@ async function main() {
   client.on('error', disconnected);
   try {
     await client.connect();
+    await verifySession(client, options, false);
     await runMigrations(client, {
       directory: path.join(root, 'drizzle/migrations'),
-      database: String(db.db),
+      database: options.database,
       signal: stop.signal,
       ...flags,
     });
@@ -64,7 +53,7 @@ async function main() {
   } finally {
     process.off('SIGINT', abort);
     process.off('SIGTERM', abort);
-    await client.end().catch(() => undefined);
+    await close();
     client.removeListener('error', disconnected);
   }
 }

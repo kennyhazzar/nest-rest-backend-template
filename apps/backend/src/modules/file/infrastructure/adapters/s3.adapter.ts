@@ -1,6 +1,6 @@
 import { Readable } from 'node:stream';
 import slugify from 'slugify';
-import { BadRequestException, Injectable, Logger } from '@nestjs/common';
+import { BadRequestException, Injectable, Logger, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { InjectS3, S3 } from 'nestjs-s3';
 import {
@@ -44,7 +44,7 @@ slugify.extend({ щ: 'shch' });
 slugify.extend({ Щ: 'SHCH' });
 
 @Injectable()
-export class FileAdapter {
+export class FileAdapter implements OnApplicationShutdown {
   private readonly logger = new Logger(FileAdapter.name);
   private readonly bucket: string;
   private readonly environment: string;
@@ -55,6 +55,10 @@ export class FileAdapter {
   ) {
     this.bucket = this.configService.getOrThrow<string>('s3.bucket');
     this.environment = this.configService.getOrThrow<string>('host.environment');
+  }
+
+  onApplicationShutdown(): void {
+    this.s3.destroy();
   }
 
   /**
@@ -114,8 +118,8 @@ export class FileAdapter {
         partSize: 5 * 1024 * 1024, // Minimum part size
       });
       return await upload.done();
-    } catch (error: any) {
-      this.logger.error(`Failed to upload file to S3: ${error}`);
+    } catch (error) {
+      this.logger.error('s3.uploadFileFailed');
       throw error;
     }
   }
@@ -144,7 +148,7 @@ export class FileAdapter {
       });
       return await upload.done();
     } catch (error) {
-      this.logger.error(`Failed to upload buffer to S3: ${error instanceof Error ? error.message : String(error)}`);
+      this.logger.error('s3.uploadBufferFailed');
       throw error;
     }
   }
@@ -180,7 +184,7 @@ export class FileAdapter {
       });
       return await upload.done();
     } catch (error) {
-      this.logger.error(`Failed to upload stream to S3: ${error instanceof Error ? error.message : String(error)}`);
+      this.logger.error('s3.uploadStreamFailed');
       throw error;
     }
   }

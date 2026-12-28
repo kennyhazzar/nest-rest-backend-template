@@ -94,7 +94,7 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
         'X-Auth-Transport',
         REQUEST_ID_HEADER_RESPONSE,
       ]),
-      exposedHeaders: [REQUEST_ID_HEADER_RESPONSE],
+      exposedHeaders: [REQUEST_ID_HEADER_RESPONSE, 'Retry-After'],
     });
   }
 
@@ -116,16 +116,17 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
     contentSecurityPolicy: { directives: { defaultSrc, styleSrc, fontSrc, imgSrc, scriptSrc } },
     crossOriginResourcePolicy,
   });
-  // Serves the local `upload/` directory at the site root (used for static assets such as favicons).
-  await app.register(fastifyStatic, { root: pathJoin(process.cwd(), 'upload'), prefix: '/' });
+  // The local wildcard route could otherwise expose files under a reserved API or documentation path.
+  if (environment !== 'production')
+    await app.register(fastifyStatic, { root: pathJoin(process.cwd(), 'upload'), prefix: '/' });
 
-  // All application routes are versioned under /api/v1, except internal routes (e.g. health
-  // checks meant for orchestrators) which stay unprefixed and unversioned.
+  // Health probes are also versioned. Only explicit internal routes are excluded.
   app.setGlobalPrefix('api/v1', {
     exclude: [{ path: 'internal/v1/*path', method: RequestMethod.ALL }],
   });
 
-  const swaggerEnabled = configService.get<boolean>('swagger.enabled', true);
+  const swaggerEnabled = configService.get<boolean>('swagger.enabled', environment !== 'production');
+  if (environment === 'production' && swaggerEnabled) throw new Error('swagger.productionForbidden');
   if (swaggerEnabled) {
     const swaggerConfig = new DocumentBuilder()
       .setTitle('Nest REST Backend Template')
@@ -149,8 +150,7 @@ export async function configureBackendApplication(app: NestFastifyApplication): 
     const docsUser = configService.get<string>('swagger.user');
     const docsPass = configService.get<string>('swagger.password');
 
-    // Swagger UI is otherwise unauthenticated; gate it behind HTTP Basic Auth when credentials
-    // are configured (typically in production) so the API surface isn't publicly browsable.
+    // Optional additional check on the local documentation UI.
     if (docsUser && docsPass) {
       const expectedUser = Buffer.from(docsUser);
       const expectedPass = Buffer.from(docsPass);

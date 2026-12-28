@@ -14,7 +14,7 @@ export class UserLogoutHandler implements ICommandHandler<UserLogoutCommand> {
   ) {}
 
   async execute(command: UserLogoutCommand): Promise<{ success: boolean; message: string }> {
-    const result = await this.authGateway.logout({ refreshToken: command.refreshToken });
+    const result = await this.authGateway.logout({ refreshToken: command.refreshToken }, command.context);
     this.eventBus.publish(new UserLoggedOutEvent(result.success));
     this.logger.log(`User logout processed: success=${result.success}`);
 

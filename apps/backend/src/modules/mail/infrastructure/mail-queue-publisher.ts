@@ -1,7 +1,7 @@
 import { Injectable, OnApplicationShutdown } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Queue, RedisConnection, type QueueOptions, type JobsOptions, type JobState } from 'bullmq';
-import { BullmqModuleOptions } from '@/options/bullmq.module.options';
+import { queueConnection } from '@/options/queue-redis';
 import type { MailJob } from './delivery-outcome';
 
 export interface PublicationQueue {
@@ -39,14 +39,9 @@ export class MailQueuePublisher implements PublicationQueue, OnApplicationShutdo
   private connect(): PublisherQueue {
     if (this.closing) throw new Error('delivery.publisher_stopped');
     if (this.broker) return this.broker;
-    const shared = BullmqModuleOptions(this.config).connection;
-    if (!shared || !('db' in shared)) throw new Error('delivery.broker_configuration');
     const queue = new PublisherQueue({
       connection: {
-        host: this.config.getOrThrow<string>('redis.host'),
-        port: this.config.getOrThrow<number>('redis.port'),
-        password: this.config.get<string>('redis.password') || undefined,
-        db: shared.db,
+        ...queueConnection(this.config, 'publisher'),
         maxRetriesPerRequest: 0,
         retryStrategy: () => null,
         connectTimeout: 2000,

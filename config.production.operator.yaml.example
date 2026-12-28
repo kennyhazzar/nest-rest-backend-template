@@ -1,0 +1,32 @@
+role: operator
+host:
+  environment: production
+
+database:
+  username: template_backend # expected service login only
+  host: ${POSTGRES_HOST:?POSTGRES_HOST is required}
+  port: ${POSTGRES_PORT:-5432}
+  ssl: true
+  db: ${POSTGRES_DB:?POSTGRES_DB is required}
+
+# Default profile for --check-templates. Provide M3_OPERATOR_DSN separately.
+operator:
+  serviceLogins: [template_backend, template_auth, template_migrator, template_installer]
+
+# For a delivery decision, add only this section.
+# delivery:
+#   payload:
+#     activeKeyId: ${DELIVERY_ACTIVE_KEY_ID:-v1}
+#     keys: ${DELIVERY_PAYLOAD_KEYS:?required}
+
+# For purge_legacy_queues, add only these two sections.
+# delivery:
+#   workersEnabled: false
+# redis:
+#   purge:
+#     host: ${REDIS_PURGE_HOST:?required}
+#     port: ${REDIS_PURGE_PORT:-6379}
+#     username: ${REDIS_PURGE_USERNAME:?required}
+#     password: ${REDIS_PURGE_PASSWORD:?required}
+#     tls: true
+#     # caFile: /run/secrets/template/redis-ca.crt

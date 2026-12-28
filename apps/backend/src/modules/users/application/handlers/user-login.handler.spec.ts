@@ -48,11 +48,14 @@ describe('LoginUserHandler', () => {
     jest.clearAllMocks();
   });
 
+  const context = { deadlineEpochMs: Date.now() + 5000, signal: new AbortController().signal };
+
   function login(): Promise<unknown> {
     return handler.execute(
       new UserLoginCommand(
         { email: 'admin@example.com', password: 'WrongPassword123!' },
         { requestIp: '127.0.0.1', userAgent: '' },
+        context,
       ),
     );
   }
@@ -114,6 +117,14 @@ describe('LoginUserHandler', () => {
     await expect(login()).rejects.toMatchObject({ message: 'user.auth.invalidCredentials' });
   });
 
+  it('does not reissue credentials after the profile read fails', async () => {
+    mockLoginResult({ success: true, userId: 'user-1' });
+    userRepository.findById.mockRejectedValueOnce(new Error('sensitive database failure'));
+    await expect(login()).rejects.toMatchObject({ status: 503, message: 'user.auth.dependencyUnavailable' });
+    expect(authGateway.login).toHaveBeenCalledTimes(1);
+    expect(userRepository.findById).toHaveBeenCalledTimes(1);
+  });
+
   it('returns domain profile and tokens while HTTP owns their presentation', async () => {
     authGateway.login.mockResolvedValue({
       success: true,
@@ -135,6 +146,7 @@ describe('LoginUserHandler', () => {
 
     expect(authGateway.login).toHaveBeenCalledWith(
       expect.objectContaining({ requestIp: '127.0.0.1', captchaProof: '' }),
+      context,
     );
   });
 
@@ -145,10 +157,14 @@ describe('LoginUserHandler', () => {
         new UserLoginCommand(
           { email: 'admin@example.com', password: 'WrongPassword123!', captchaProof: 'synthetic-proof' },
           { requestIp: '127.0.0.1', userAgent: '' },
+          context,
         ),
       ),
     ).rejects.toMatchObject({ response: expect.objectContaining({ requiresCaptcha: true }) });
-    expect(authGateway.login).toHaveBeenCalledWith(expect.objectContaining({ captchaProof: 'synthetic-proof' }));
+    expect(authGateway.login).toHaveBeenCalledWith(
+      expect.objectContaining({ captchaProof: 'synthetic-proof' }),
+      context,
+    );
   });
 });
 

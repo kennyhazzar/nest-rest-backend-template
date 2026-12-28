@@ -5,18 +5,34 @@ import { Logger } from 'nestjs-pino';
 
 import { AppModule } from './app.module';
 import { configureBackendApplication, createBackendAdapter } from './bootstrap';
-import { loadConfiguration } from '@libs/common/configuration';
+import { preflightDatabase } from '@libs/database/connection';
+import { prepareAuthClient } from '@libs/contracts/auth/grpc-credentials';
+import { reconcileInstalled } from './modules/migration/bootstrap-cli';
+import { EncryptionService } from './common/crypto/encryption.service';
+import { resolveRetentionPolicy } from './modules/retention/retention-policy';
+import { validateBackendIO } from './options/validate-backend-io';
+import { loadConfiguration, isolatedConfig } from '@libs/common/configuration';
 import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
-void (async () => {
-  const initialConfig = new ConfigService(loadConfiguration());
+async function bootstrap() {
+  const snapshot = loadConfiguration('backend');
+  const initialConfig = isolatedConfig(snapshot);
+  prepareAuthClient(snapshot);
+  if (initialConfig.get('host.environment') === 'production') {
+    validateBackendIO(initialConfig);
+    resolveRetentionPolicy(snapshot.retention);
+    new EncryptionService(initialConfig);
+    if (initialConfig.getOrThrow<number>('host.port') > 65535) throw new Error('CONFIG_FORMAT_INVALID');
+  }
   const authConfiguration = resolveAuthConfiguration((key) => initialConfig.get<unknown>(key));
+  await preflightDatabase(snapshot, 'backend', reconcileInstalled);
   const app = await NestFactory.create<NestFastifyApplication>(
-    AppModule,
+    AppModule.register(snapshot),
     createBackendAdapter(authConfiguration.trustedProxies),
     {
-      bufferLogs: false,
-      autoFlushLogs: true,
+      abortOnError: false,
+      bufferLogs: true,
+      autoFlushLogs: false,
     },
   );
   await configureBackendApplication(app);
@@ -39,4 +55,9 @@ void (async () => {
       NestApplication.name,
     );
   }
-})();
+}
+
+bootstrap().catch(() => {
+  process.stderr.write('BACKEND_BOOTSTRAP_FAILED\n');
+  process.exit(1);
+});

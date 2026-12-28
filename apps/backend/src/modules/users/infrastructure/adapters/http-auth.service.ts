@@ -258,6 +258,7 @@ export class HttpAuthService {
   }
 
   clear(reply: FastifyReply): void {
+    if (reply.raw?.destroyed || reply.raw?.writableEnded) return;
     if (this.configuration.mode !== AuthMode.RESPONSE_ONLY) clearAuthCookies(reply, this.configuration);
   }
 

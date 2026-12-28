@@ -57,7 +57,7 @@ describe('transactional template seed on disposable PostgreSQL', () => {
       const content = '<mjml><mj-body /></mjml>';
       await expect(repo.create({ name, content, subject: 'Fixture' })).rejects.toThrow(formatError);
       await seed.migrateAndSeed();
-      await expect(checkMailTemplates(drizzle(pool), ctx.dsn.user)).rejects.toThrow('operator_forbidden');
+      await expect(checkMailTemplates(drizzle(pool), ctx.dsn.user, ctx.dsn.user)).rejects.toThrow('operator_forbidden');
       const actor = 'template_op_' + randomBytes(8).toString('hex');
       const password = randomBytes(32).toString('hex');
       await pool.query('CREATE ROLE m3_delivery_operator NOLOGIN');
@@ -71,7 +71,7 @@ describe('transactional template seed on disposable PostgreSQL', () => {
         connectionTimeoutMillis: 5000,
         query_timeout: 15000,
       });
-      const check = () => checkMailTemplates(drizzle(operator), ctx.dsn.user);
+      const check = () => checkMailTemplates(drizzle(operator), ctx.dsn.user, actor);
       const current = async () => (await db.select().from(mailTemplate).where(eq(mailTemplate.name, name)))[0];
       try {
         await expect(check()).rejects.toThrow();
@@ -235,6 +235,7 @@ describe('transactional template seed on disposable PostgreSQL', () => {
   it('rolls back a partial bootstrap and preserves IDs, tombstones and custom/effective grants on two concurrent starts', async () => {
     await seedFixture(async (ctx, pool, db, seed) => {
       await runOwnedMigrations(ctx.signal);
+      await expect(seed.migrateAndSeed('restart')).rejects.toThrow('SEED_STATE_INVALID');
       await pool.query(
         "CREATE FUNCTION m3_fail_seed() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'FIXTURE_SEED_ROLLBACK'; END $$",
       );
@@ -254,6 +255,10 @@ describe('transactional template seed on disposable PostgreSQL', () => {
       }
       await pool.query('DROP TRIGGER m3_fail_seed ON mail_template');
       await Promise.all([seed.migrateAndSeed(), seed.migrateAndSeed()]);
+      await expect(seed.migrateAndSeed('install')).rejects.toThrow('BOOTSTRAP_ADMIN_UNEXPECTED');
+      await pool.query('UPDATE template_seed_state SET "catalogVersion"=0');
+      await expect(seed.migrateAndSeed('restart')).rejects.toThrow('SEED_CATALOG_INCOMPATIBLE');
+      await pool.query('UPDATE template_seed_state SET "catalogVersion"=1');
       const initial = await pool.query('SELECT id FROM role_permission ORDER BY id');
       expect(initial.rowCount).toBe(48);
       expect((await pool.query('SELECT count(*)::int AS n FROM "user"')).rows[0].n).toBe(1);
@@ -269,6 +274,9 @@ describe('transactional template seed on disposable PostgreSQL', () => {
       await pool.query("INSERT INTO user_role(name,type,description) VALUES ('custom user role','user','original')");
       await pool.query('UPDATE mail_template SET "deletedAt"=now() WHERE name=\'welcome\'');
       await pool.query("UPDATE notification_template SET content='edited',\"isActive\"=false WHERE name='welcome'");
+      const before = await pool.query('SELECT * FROM template_seed_state');
+      await Promise.all([seed.migrateAndSeed('restart'), seed.migrateAndSeed('restart')]);
+      expect((await pool.query('SELECT * FROM template_seed_state')).rows).toEqual(before.rows);
       await Promise.all([seed.migrateAndSeed(), seed.migrateAndSeed()]);
       const rows = await pool.query(
         'SELECT id,"isActive" AS enabled,"deletedAt" IS NOT NULL AS deleted,"systemKey" AS key FROM role_permission',

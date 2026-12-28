@@ -303,6 +303,25 @@ describe('M2 real HTTP pipeline, compiled auth RPC and authoritative stores', ()
     await closeTestDb();
   });
 
+  it('keeps owner and ADMIN/MANAGER checks for private user reads while clients use /auth/me', async () => {
+    const owner = await account();
+    for (const [actor, status] of [
+      [owner, 200],
+      [await account(), 403],
+      [await account(RoleType.ADMIN), 200],
+      [await account(RoleType.MANAGER), 200],
+    ] as const) {
+      const { browser, tokens } = await login(actor);
+      const headers = { authorization: 'Bearer ' + tokens.accessToken };
+      const self = await send(browser, 'GET', '/api/v1/auth/me', undefined, headers);
+      expect(self.statusCode).toBe(200);
+      expect(self.json<{ data: { id: string } }>().data.id).toBe(actor.id);
+      const target = await send(browser, 'GET', '/api/v1/users/' + owner.id, undefined, headers);
+      expect(target.statusCode).toBe(status);
+      if (status === 200) expect(target.json<{ data: { id: string } }>().data.id).toBe(owner.id);
+    }
+  });
+
   it('COOKIES_ONLY browser login/refresh/logout uses one root cookie tuple and bounded integer JWT lifetimes', async () => {
     setConfig('auth.mode', AuthMode.COOKIES_ONLY);
     setConfig('auth.cookies.refreshToken.maxAgeSeconds', 60);

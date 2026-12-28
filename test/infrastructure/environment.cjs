@@ -28,6 +28,48 @@ const { runNode, stopChild } = require('./processes.cjs');
 const { networkPolicy, allocateNetwork } = require('./network.cjs');
 
 const ROOT = path.resolve(__dirname, '../..');
+
+// Nested suites also run the disposable Docker harness. Inherit just the executable,
+// home, temp and Docker discovery settings they need. The harness supplies all app inputs.
+const runnerKeys = new Set([
+  'PATH',
+  'PATHEXT',
+  'SYSTEMROOT',
+  'WINDIR',
+  'COMSPEC',
+  'OS',
+  'PROCESSOR_ARCHITECTURE',
+  'NUMBER_OF_PROCESSORS',
+  'PROGRAMFILES',
+  'PROGRAMFILES(X86)',
+  'PROGRAMDATA',
+  'HOME',
+  'USERPROFILE',
+  'APPDATA',
+  'LOCALAPPDATA',
+  'TEMP',
+  'TMP',
+  'TMPDIR',
+  'TZ',
+  'LANG',
+  'LC_ALL',
+  'XDG_RUNTIME_DIR',
+  'DOCKER_HOST',
+  'DOCKER_CONTEXT',
+  'DOCKER_CONFIG',
+  'DOCKER_CERT_PATH',
+  'DOCKER_TLS_VERIFY',
+  'CI',
+  'GITHUB_ACTIONS',
+  'M0_TEST_NETWORK_CIDR',
+  'M0_TEST_NETWORK_FALLBACK_CIDR',
+]);
+/** @param {NodeJS.ProcessEnv} source @returns {NodeJS.ProcessEnv} */
+function runnerEnvironment(source) {
+  return Object.fromEntries(
+    Object.entries(source).filter(([key]) => runnerKeys.has(process.platform === 'win32' ? key.toUpperCase() : key)),
+  );
+}
 /** @typedef {{id: string, name: string, ports: Record<string, number>}} OwnedContainer */
 /** @typedef {'integration' | 'e2e' | 'docker-smoke'} Tier */
 const images = {
@@ -79,7 +121,9 @@ function configuration(tier, runId, dsn, containers, authPort) {
       refresh: { token: secret(), expires: '7days', jwtAlgorithm: 'HS512' },
     },
     security: { encryptionKey: secret() },
-    grpc: { authService: { port: authPort, url: `127.0.0.1:${authPort}`, sharedSecret: secret() } },
+    grpc: {
+      authService: { bindHost: '127.0.0.1', port: authPort, url: `127.0.0.1:${authPort}`, sharedSecret: secret() },
+    },
     auth: {
       mode: 'HYBRID',
       trustedOrigins: ['http://127.0.0.1'],
@@ -204,13 +248,13 @@ async function runWithContext(
   }
 }
 
-/** @template T @param {Tier} tier @param {(context: Awaited<ReturnType<typeof createEnvironment>>) => Promise<T>} work @returns {Promise<T>} */
-async function withEnvironment(tier, work) {
-  return runWithContext(await createEnvironment(tier), work);
+/** @template T @param {Tier} tier @param {(context: Awaited<ReturnType<typeof createEnvironment>>) => Promise<T>} work @param {boolean} [secure] @returns {Promise<T>} */
+async function withEnvironment(tier, work, secure = false) {
+  return runWithContext(await createEnvironment(tier, secure), work);
 }
 
 /** @param {Tier} tier */
-async function createEnvironment(tier) {
+async function createEnvironment(tier, secure = false) {
   const subnetPolicy = networkPolicy();
   const suffix = randomBytes(10).toString('hex');
   const runId = `m0-${suffix}`;
@@ -262,6 +306,7 @@ async function createEnvironment(tier) {
   const previous = {};
   const environmentKeys = [
     'NODE_ENV',
+    'APP_PROFILE',
     'CONFIG_FILE',
     'TEST_DATABASE_URL',
     'TEST_PROOF_FILE',
@@ -428,6 +473,7 @@ async function createEnvironment(tier) {
     const user = `m0_${suffix.slice(0, 12)}`;
     const password = randomBytes(24).toString('hex');
     secrets.push(password);
+    const pgTLS = secure ? require('./secure-services.cjs').pgServer(tempDir) : undefined;
     const postgres = await addContainer(
       'postgres',
       images.postgres,
@@ -440,8 +486,10 @@ async function createEnvironment(tier) {
         `POSTGRES_USER=${user}`,
         '--env',
         `POSTGRES_PASSWORD=${password}`,
+        ...(pgTLS?.args ?? []),
       ],
       [5432],
+      pgTLS?.command,
     );
     const redisPassword = randomBytes(24).toString('hex');
     secrets.push(redisPassword);
@@ -515,8 +563,9 @@ async function createEnvironment(tier) {
     config.s3.secretKey = password;
     writeFileSync(configPath, JSON.stringify(config, null, 2), { mode: 0o600 });
     const env = {
-      ...process.env,
+      ...runnerEnvironment(process.env),
       NODE_ENV: 'test',
+      APP_PROFILE: 'test',
       CONFIG_FILE: configPath,
       TEST_PROOF_FILE: proofPath,
       TEST_RUN_ID: runId,
@@ -589,6 +638,7 @@ async function createEnvironment(tier) {
       nonce,
       networkName,
       networkId,
+      pgTLS,
       tempDir,
       proofPath,
       configPath,
@@ -622,4 +672,13 @@ async function createEnvironment(tier) {
   }
 }
 
-module.exports = { withEnvironment, createEnvironment, runWithContext, runNode, waitFor, tcpReady, ROOT };
+module.exports = {
+  withEnvironment,
+  createEnvironment,
+  runWithContext,
+  runNode,
+  waitFor,
+  tcpReady,
+  runnerEnvironment,
+  ROOT,
+};

@@ -1,27 +1,41 @@
-import { Injectable } from '@nestjs/common';
+import { Inject, Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { and, eq, isNull, sql } from 'drizzle-orm';
-import { isStrongPassword } from 'class-validator';
+import { isEmail, isStrongPassword } from 'class-validator';
 import { PasswordService } from '@libs/auth/password.service';
 import { lockIncomingEmail } from '@libs/delivery/intent';
 import { user, userRole } from '@libs/database/users.schema';
 import { RoleType } from '@/enums/role-type.enum';
 import type { SeedTransaction } from './seed-transaction';
 
+/** The initial credentials must be accepted by both REST and the auth RPC. */
+export function bootstrapCredentials(config: ConfigService) {
+  const email = config.getOrThrow<string>('admin.email');
+  const password = config.getOrThrow<string>('admin.password');
+  if (typeof email !== 'string' || email.length > 100 || !isEmail(email)) throw new Error('admin.emailInvalid');
+  if (
+    typeof password !== 'string' ||
+    password.length > 128 ||
+    !isStrongPassword(password, { minLength: 8, minLowercase: 1, minUppercase: 1, minNumbers: 1, minSymbols: 1 })
+  ) {
+    throw new Error('admin.passwordWeak');
+  }
+  return { email, password };
+}
+
 @Injectable()
 export class UserSeedService {
   constructor(
     private readonly config: ConfigService,
-    private readonly passwords: PasswordService,
+    @Inject(PasswordService) private readonly passwords: Pick<PasswordService, 'hashPassword'>,
   ) {}
 
-  async prepare(fresh: boolean): Promise<{ email: string; hash: string } | undefined> {
-    if (!fresh) return undefined;
-    const password = this.config.getOrThrow<string>('admin.password');
-    if (!isStrongPassword(password, { minLength: 8, minLowercase: 1, minUppercase: 1, minNumbers: 1, minSymbols: 1 })) {
-      throw new Error('admin.passwordWeak');
+  async prepare(fresh: boolean, installing = false): Promise<{ email: string; hash: string } | undefined> {
+    if (!fresh) {
+      if (installing && this.config.get('admin') !== undefined) throw new Error('BOOTSTRAP_ADMIN_UNEXPECTED');
+      return undefined;
     }
-    const email = this.config.getOrThrow<string>('admin.email');
+    const { email, password } = bootstrapCredentials(this.config);
     return { email, hash: await this.passwords.hashPassword(password) };
   }
 

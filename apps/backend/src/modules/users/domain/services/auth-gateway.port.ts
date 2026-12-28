@@ -15,6 +15,8 @@ import {
   ResetPasswordResponse,
 } from '@libs/contracts/auth';
 
+export type AuthCallContext = Readonly<{ signal: AbortSignal; deadlineEpochMs: number }>;
+
 /**
  * Port for the auth-service capability (credential verification, token issuance/rotation,
  * password reset/change). The only thing CQRS handlers in this module depend on for these
@@ -22,11 +24,11 @@ import {
  * place in this module that knows about gRPC.
  */
 export abstract class AuthGatewayPort {
-  abstract login(request: LoginRequest): Promise<LoginResponse>;
-  abstract refreshTokens(request: RefreshTokensRequest): Promise<RefreshTokensResponse>;
-  abstract logout(request: LogoutRequest): Promise<LogoutResponse>;
-  abstract logoutAll(request: LogoutAllRequest): Promise<LogoutAllResponse>;
-  abstract forgotPassword(request: ForgotPasswordRequest): Promise<ForgotPasswordResponse>;
-  abstract resetPassword(request: ResetPasswordRequest): Promise<ResetPasswordResponse>;
-  abstract changePassword(request: ChangePasswordRequest): Promise<ChangePasswordResponse>;
+  abstract login(request: LoginRequest, context: AuthCallContext): Promise<LoginResponse>;
+  abstract refreshTokens(request: RefreshTokensRequest, context: AuthCallContext): Promise<RefreshTokensResponse>;
+  abstract logout(request: LogoutRequest, context: AuthCallContext): Promise<LogoutResponse>;
+  abstract logoutAll(request: LogoutAllRequest, context: AuthCallContext): Promise<LogoutAllResponse>;
+  abstract forgotPassword(request: ForgotPasswordRequest, context: AuthCallContext): Promise<ForgotPasswordResponse>;
+  abstract resetPassword(request: ResetPasswordRequest, context: AuthCallContext): Promise<ResetPasswordResponse>;
+  abstract changePassword(request: ChangePasswordRequest, context: AuthCallContext): Promise<ChangePasswordResponse>;
 }

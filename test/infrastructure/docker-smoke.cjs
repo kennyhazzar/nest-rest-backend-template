@@ -2,9 +2,8 @@
 const assert = require('node:assert/strict');
 const { readFileSync, writeFileSync } = require('node:fs');
 const path = require('node:path');
-const grpc = require('@grpc/grpc-js');
-const protoLoader = require('@grpc/proto-loader');
-const { withEnvironment, waitFor, tcpReady, ROOT } = require('./environment.cjs');
+const { rpcFixture, authCalls } = require('./rpc-fixture.cjs');
+const { withEnvironment, waitFor, tcpReady } = require('./environment.cjs');
 const { OWNER, OWNER_LABEL, RUN_LABEL, NONCE_LABEL, nonceHash, docker: dockerCommand } = require('./ownership.cjs');
 const { verifyServices } = require('./service-smoke.cjs');
 const { verifyBuildContext } = require('./context-smoke.cjs');
@@ -18,41 +17,16 @@ async function request(url, options = {}) {
   return fetch(url, { ...options, signal: AbortSignal.timeout(5000) });
 }
 
-/** @param {number} port @param {string} email @param {string} password @param {string} sharedSecret */
-async function grpcLogin(port, email, password, sharedSecret) {
-  const definition = protoLoader.loadSync(path.join(ROOT, 'libs/contracts/auth/auth.proto'), {
-    keepCase: false,
-    longs: String,
-    enums: String,
-    defaults: true,
-    oneofs: true,
-  });
-  const service = definition['auth.AuthService'];
-  if (!service || !('Login' in service)) throw new Error('AuthService Login definition is missing');
-  /** @typedef {{success:boolean,accessToken:string,userId:string}} RpcResponse */
-  const method = /** @type {import('@grpc/grpc-js').MethodDefinition<{email:string,password:string},RpcResponse>} */ (
-    service.Login
-  );
-  const client = new grpc.Client('127.0.0.1:' + port, grpc.credentials.createInsecure());
-  const metadata = new grpc.Metadata();
-  metadata.set('x-auth-service-key', sharedSecret);
+/** @param {string} dir @param {number} port @param {string} email @param {string} password @param {string} sharedSecret */
+async function grpcLogin(dir, port, email, password, sharedSecret) {
+  const rpc = authCalls(dir, port, sharedSecret);
   try {
-    /** @type {RpcResponse} */
-    const response = await new Promise((resolve, reject) => {
-      client.makeUnaryRequest(
-        method.path,
-        method.requestSerialize,
-        method.responseDeserialize,
-        { email, password },
-        metadata,
-        { deadline: new Date(Date.now() + 5000) },
-        (error, value) => (error ? reject(error) : value ? resolve(value) : reject(new Error('No RPC response'))),
-      );
-    });
+    await rpc.ready();
+    const response = await rpc.call('Login', { email, password });
     assert.equal(response.success, true, 'Direct gRPC login must verify the seeded credentials');
     assert(response.accessToken);
   } finally {
-    client.close();
+    rpc.close();
   }
 }
 
@@ -139,13 +113,33 @@ async function runDockerSmoke(options = {}) {
         config.s3.endpoint = 'http://minio:9000';
         config.mailer.host = 'mailpit';
         config.mailer.port = 1025;
+        config.grpc.authService.bindHost = '0.0.0.0';
         config.grpc.authService.port = 50051;
         config.grpc.authService.url = 'auth-service:50051';
         config.host.hostname = '0.0.0.0';
         config.host.port = 3000;
+        const rpc = rpcFixture(context.tempDir);
+        const authPath = path.join(context.tempDir, 'auth-config.json');
+        writeFileSync(
+          authPath,
+          JSON.stringify({
+            ...config,
+            grpc: {
+              authService: {
+                ...config.grpc.authService,
+                tls: { ...rpc.server.tls, clientDnsName: 'backend.local.test' },
+              },
+            },
+          }),
+          { mode: 0o644 },
+        );
         const configPath = path.join(context.tempDir, 'container-config.json');
         // The Linux image runs as UID node; this run-only fixture contains no real secrets.
-        writeFileSync(configPath, JSON.stringify(config), { mode: 0o644 });
+        writeFileSync(
+          configPath,
+          JSON.stringify({ ...config, grpc: { authService: { ...config.grpc.authService, tls: rpc.client.tls } } }),
+          { mode: 0o644 },
+        );
         const args = [
           '--mount',
           'type=bind,source=' + configPath + ',target=/app/config.m0.json,readonly',
@@ -153,16 +147,22 @@ async function runDockerSmoke(options = {}) {
           'CONFIG_FILE=/app/config.m0.json',
           '--env',
           'NODE_ENV=test',
+          '--env',
+          'APP_PROFILE=test',
         ];
         operation = 'auth-startup';
         // Optional fixture instrumentation stays outside release images and production configuration.
-        const authArgs = [...args, ...((await options.authArguments?.(context)) ?? [])];
+        const authArgs = [
+          ...args.map((value) => value.replace(configPath, authPath)),
+          ...rpc.server.args,
+          ...((await options.authArguments?.(context)) ?? []),
+        ];
         const auth = await context.addContainer('auth-service', authImage.id, authArgs, [50051]);
         await inspectImage(authImage, auth.id);
         operation = 'auth-readiness';
         await waitFor((signal) => tcpReady(auth.ports['50051'], signal), 'Docker auth-service', 90000, context.signal);
         operation = 'container-startup';
-        const backend = await context.addContainer('backend', backendImage.id, args, [3000]);
+        const backend = await context.addContainer('backend', backendImage.id, [...args, ...rpc.client.args], [3000]);
         await inspectImage(backendImage, backend.id);
         let base = 'http://127.0.0.1:' + backend.ports['3000'];
         const ready = () =>
@@ -188,6 +188,7 @@ async function runDockerSmoke(options = {}) {
         assert(document.paths?.['/api/v1/auth/login'], 'Swagger document must contain real auth routes');
         operation = 'grpc-login';
         await grpcLogin(
+          context.tempDir,
           auth.ports['50051'],
           config.admin.email,
           config.admin.password,
@@ -247,9 +248,6 @@ async function runDockerSmoke(options = {}) {
           }
           await scanner.verifyPair();
         }
-        console.log(
-          'Docker smoke PASS: both images, fresh migrations, health, Swagger, REST-to-gRPC login, JWT, restart preserves data and runtime assets.',
-        );
       } catch (error) {
         try {
           await captureContainerDiagnostics(context, operation);
@@ -260,6 +258,25 @@ async function runDockerSmoke(options = {}) {
         throw error;
       }
     });
+    // The local range may contain just one /28. Release it before the production rehearsal.
+    stop.signal.throwIfAborted();
+    await withEnvironment(
+      'docker-smoke',
+      async (context) => {
+        const backend = builtImages.get('backend'),
+          auth = builtImages.get('auth');
+        assert(backend?.id && auth?.id);
+        diagnosticContext = context;
+        operation = 'service-io';
+        await inspectImage(backend);
+        await inspectImage(auth);
+        await require('./secure-smoke.cjs').secureSmoke(context, backend.id, auth.id);
+      },
+      true,
+    );
+    console.log(
+      'Docker smoke PASS: both images, fresh migrations, health, Swagger, REST-to-gRPC login, JWT, restart preserves data and runtime assets.',
+    );
   } catch (error) {
     failed = true;
     failure = error;

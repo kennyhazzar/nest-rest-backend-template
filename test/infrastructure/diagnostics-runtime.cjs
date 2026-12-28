@@ -8,6 +8,7 @@ const os = require('node:os');
 const path = require('node:path');
 const grpc = require('@grpc/grpc-js');
 const protoLoader = require('@grpc/proto-loader');
+const { rpcClient } = require('./rpc-fixture.cjs');
 const { runDockerSmoke } = require('./docker-smoke.cjs');
 const { withPostgres } = require('./readiness.cjs');
 const { assertOwnedDatabase } = require('./ownership.cjs');
@@ -121,7 +122,17 @@ async function main() {
           service.ForgotPassword
         );
         const auth = context.containers['auth-service'];
-        const client = new grpc.Client('127.0.0.1:' + auth.ports['50051'], grpc.credentials.createInsecure());
+        const client = rpcClient(context.tempDir, auth.ports['50051']);
+        for (const leaf of ['caller', 'auth', 'client-ca', 'server-ca']) {
+          const pem = fs.readFileSync(path.join(context.tempDir, leaf + '.key'), 'utf8');
+          additionalSecrets.push(
+            ...pem
+              .trim()
+              .split(/\r?\n/)
+              .filter((line) => line.length >= 40 && !line.includes('PRIVATE KEY')),
+          );
+        }
+        additionalSecrets.push(context.config.grpc.authService.sharedSecret, context.config.database.password);
         const metadata = new grpc.Metadata();
         metadata.set('x-auth-service-key', context.config.grpc.authService.sharedSecret);
         let rpcFailed = false;
@@ -155,7 +166,8 @@ async function main() {
         });
         const raw = logs.stdout + '\n' + logs.stderr;
         runtimeLogsSafe =
-          !raw.includes(token) && !/(?:Failed query:|\bparams:|"(?:params|parameters|query)"\s*:)/i.test(raw);
+          ![token, ...additionalSecrets].some((value) => raw.includes(value)) &&
+          !/(?:Failed query:|\bparams:|"(?:params|parameters|query)"\s*:)/i.test(raw);
         assert(runtimeLogsSafe, 'The application must normalize the controlled auth persistence failure');
         assert(raw.includes('AUTH_PERSISTENCE_FAILURE'), 'The expected safe persistence failure code must be retained');
         await withPostgres(context.dsn, context.signal, async (connection) => {
@@ -222,13 +234,21 @@ async function main() {
       ),
     );
 
+  const search = new Set(
+    [token, ...additionalSecrets].flatMap((value) => [
+      value,
+      encodeURIComponent(value),
+      Buffer.from(value).toString('base64'),
+      Buffer.from(value).toString('base64url'),
+    ]),
+  );
   const inspected = [
     ...fs.readdirSync(CI_DIRECTORY).map((name) => ({ kind: 'source', file: path.join(CI_DIRECTORY, name) })),
     ...fs.readdirSync(directory).map((name) => ({ kind: 'upload', file: path.join(directory, name) })),
   ].map(({ kind, file }) => {
     const text = fs.readFileSync(file, 'utf8');
     validateRecord(JSON.parse(text));
-    const matches = [token, ...additionalSecrets].reduce(
+    const matches = [...search].reduce(
       (count, secret) => count + text.split(secret).length - 1 + (path.basename(file).includes(secret) ? 1 : 0),
       0,
     );
@@ -245,6 +265,7 @@ async function main() {
     oracle: 'owned-process-issuer-instrumentation',
     additionalSecretFingerprints: additionalSecrets.map((secret) => createHash('sha256').update(secret).digest('hex')),
     matches: 0,
+    searchedForms: search.size,
     guardVerified,
     expectedHarnessFailure: true,
     safeTechnicalStatePreserved: true,

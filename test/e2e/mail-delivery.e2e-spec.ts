@@ -206,6 +206,7 @@ describe('Independent mail subsystem with owned Mailpit (E2E)', () => {
         encoding: 'utf8',
         env: {
           NODE_ENV: 'test',
+          APP_PROFILE: 'test',
           CONFIG_FILE: process.env.CONFIG_FILE,
           M3_OPERATOR_DSN: dsn,
           SystemRoot: process.env.SystemRoot,

@@ -4,7 +4,7 @@ Accepted in M3.
 
 ## Decision
 
-One backend bootstrap transaction installs roles, grants, the initial administrator and templates. A locked singleton records installation provenance and catalog version. The migration runner can mark a database `fresh_pending` only when it began from an empty managed schema and history in the same run. Bootstrap rechecks the relevant tables under lock. If provenance is lost between migration commits, the existing-installation rules apply. Expensive password hashing runs before the transaction.
+The [dedicated production installer](0019-release-roles.md) uses the same transaction as the development bootstrap. One backend bootstrap transaction installs roles, grants, the initial administrator and templates. A locked singleton records installation provenance and catalog version. The migration runner can mark a database `fresh_pending` only when it began from an empty managed schema and history in the same run. Bootstrap rechecks the relevant tables under lock. If provenance is lost between migration commits, the existing-installation rules apply. Expensive password hashing runs before the transaction.
 
 Roles and templates have unique names. A grant's natural key is its role type, action and subject, including disabled and soft-deleted rows. A nullable system key identifies installer-created rows. A matching name on a legacy row leaves ownership with the installation. Conflicting identities stop bootstrap.
 

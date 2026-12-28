@@ -53,6 +53,8 @@ jobs:
           corepack enable
           corepack install
           pnpm install --frozen-lockfile
+      - name: Build the host adapters used by the isolated transport checks
+        run: pnpm build:all
       - name: Fetch the pinned scanner
         run: docker pull "$(node -p "require('./test/infrastructure/image-security.cjs').TRIVY_IMAGE")"
       - name: Rebuild, exercise and scan both images with current security data

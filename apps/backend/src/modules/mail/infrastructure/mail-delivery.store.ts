@@ -16,13 +16,31 @@ import { lockIncomingEmail, channelsFor, type DeliveryTransaction } from '@libs/
 import { Decision, MailJob, retryDelaysMs } from './delivery-outcome';
 
 type MailRow = typeof mail.$inferSelect;
-type Account = typeof user.$inferSelect;
-type Notice = typeof notification.$inferSelect;
+type Account = Pick<
+  typeof user.$inferSelect,
+  | 'id'
+  | 'email'
+  | 'name'
+  | 'surname'
+  | 'roleId'
+  | 'deletedAt'
+  | 'blocked'
+  | 'verified'
+  | 'tokenVersion'
+  | 'lockedUntil'
+  | 'notificationChannels'
+>;
+type Notice = Pick<typeof notification.$inferSelect, 'userId' | 'deletedAt' | 'state' | 'title' | 'content' | 'type'>;
 interface Guards {
   account?: Account;
-  recovery?: typeof passwordResetToken.$inferSelect;
+  recovery?: Pick<
+    typeof passwordResetToken.$inferSelect,
+    'userId' | 'tokenVersion' | 'revokedAt' | 'isUsed' | 'expiresAt'
+  > & { tokenDigest: string | null };
   notice?: Notice;
-  magic?: typeof magicLinkToken.$inferSelect;
+  magic?: Pick<typeof magicLinkToken.$inferSelect, 'email' | 'isUsed' | 'deletedAt' | 'expiresAt'> & {
+    tokenDigest: string | null;
+  };
   validRole: boolean;
   now: Date;
 }
@@ -51,11 +69,23 @@ export async function dbNow(tx: DeliveryTransaction): Promise<Date> {
 }
 
 /** Acquire all authority locks before mail/attempt/outbox locks, even on a duplicate job. */
-export async function lockMailAuthority(tx: DeliveryTransaction, binding: MailRow): Promise<Guards> {
+export async function lockMailAuthority(tx: DeliveryTransaction, binding: MailRow, sending = false): Promise<Guards> {
   const personal = binding.recipientUserId;
   if (!personal) await lockIncomingEmail(tx, binding.to);
   const [account] = await tx
-    .select()
+    .select({
+      id: user.id,
+      email: user.email,
+      name: user.name,
+      surname: user.surname,
+      roleId: user.roleId,
+      deletedAt: user.deletedAt,
+      blocked: user.blocked,
+      verified: user.verified,
+      tokenVersion: user.tokenVersion,
+      lockedUntil: user.lockedUntil,
+      notificationChannels: user.notificationChannels,
+    })
     .from(user)
     .where(personal ? eq(user.id, personal) : eq(user.email, binding.to))
     .for('update');
@@ -66,15 +96,48 @@ export async function lockMailAuthority(tx: DeliveryTransaction, binding: MailRo
         .where(and(eq(userRole.id, account.roleId), isNull(userRole.deletedAt)))
         .for('share')
     : [];
+  // Only the sender compares the digest. A personal operator needs the state and lock alone.
   const [recovery] = binding.recoveryId
-    ? await tx.select().from(passwordResetToken).where(eq(passwordResetToken.id, binding.recoveryId)).for('update')
+    ? await tx
+        .select({
+          userId: passwordResetToken.userId,
+          tokenVersion: passwordResetToken.tokenVersion,
+          revokedAt: passwordResetToken.revokedAt,
+          isUsed: passwordResetToken.isUsed,
+          expiresAt: passwordResetToken.expiresAt,
+          tokenDigest: sending ? passwordResetToken.tokenDigest : sql<null>`NULL`,
+        })
+        .from(passwordResetToken)
+        .where(eq(passwordResetToken.id, binding.recoveryId))
+        .for('update')
     : [];
   const [magic] =
     binding.origin === 'magic_link' && binding.intentKey
-      ? await tx.select().from(magicLinkToken).where(eq(magicLinkToken.id, binding.intentKey)).for('update')
+      ? await tx
+          .select({
+            email: magicLinkToken.email,
+            isUsed: magicLinkToken.isUsed,
+            deletedAt: magicLinkToken.deletedAt,
+            expiresAt: magicLinkToken.expiresAt,
+            tokenDigest: sending ? magicLinkToken.tokenDigest : sql<null>`NULL`,
+          })
+          .from(magicLinkToken)
+          .where(eq(magicLinkToken.id, binding.intentKey))
+          .for('update')
       : [];
   const [notice] = binding.notificationId
-    ? await tx.select().from(notification).where(eq(notification.id, binding.notificationId)).for('update')
+    ? await tx
+        .select({
+          userId: notification.userId,
+          deletedAt: notification.deletedAt,
+          state: notification.state,
+          title: notification.title,
+          content: notification.content,
+          type: notification.type,
+        })
+        .from(notification)
+        .where(eq(notification.id, binding.notificationId))
+        .for('update')
     : [];
   return { account, recovery, magic, notice, validRole: !!role, now: await dbNow(tx) };
 }
@@ -307,7 +370,7 @@ export class MailDeliveryStore {
 
   async beginSend(claim: Claim, timeoutMs: number, digest?: string): Promise<boolean> {
     return this.db.transaction(async (tx) => {
-      const g = await lockMailAuthority(tx, claim.mail);
+      const g = await lockMailAuthority(tx, claim.mail, true);
       const [m] = await tx.select().from(mail).where(eq(mail.id, claim.mail.id)).for('update');
       if (!m || m.state !== 'preparing' || m.cycle !== claim.mail.cycle || m.workerIncarnation !== claim.owner)
         return false;

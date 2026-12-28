@@ -82,6 +82,11 @@ describe('Authentication startup configuration', () => {
     ['jwt.access.token', 'development-secret-change-me-value'],
     ['jwt.access.token', ` ${'a'.repeat(64)}`],
     ['grpc.authService.sharedSecret', undefined],
+    ['grpc.authService.sharedSecret', 'Aa'.repeat(129)],
+    ['grpc.authService.sharedSecret', 'Aa'.repeat(20) + ',merged'],
+    ['grpc.authService.sharedSecret', 'Aa'.repeat(20) + ' xyz'],
+    ['grpc.authService.sharedSecret', 'Aa'.repeat(20) + '\nxyz'],
+    ['grpc.authService.sharedSecret', 'Aa'.repeat(20) + 'я'],
     ['captcha.hashPepper', 'weak'],
     ['auth.mode', 'OTHER'],
     ['auth.csrf.enabled', 'true'],
@@ -110,6 +115,12 @@ describe('Authentication startup configuration', () => {
     ['auth.trustedOrigins', ['https://client.example/']],
     ['auth.trustedOrigins', ['ftp://client.example']],
     ['host.trustedProxies', true],
+    ['host.trustedProxies', ['0.0.0.0/0']],
+    ['host.trustedProxies', ['::ffff:0.0.0.0/96']],
+    ['host.trustedProxies', ['::ffff:0:0/96']],
+    ['host.trustedProxies', ['::/80']],
+    ['host.trustedProxies', ['fe80::1%eth0']],
+    ['host.trustedProxies', ['::/00']],
     ['host.trustedProxies', []],
     ['host.trustedProxies', ['localhost']],
     ['host.trustedProxies', ['10.0.0.0/33']],
@@ -128,6 +139,17 @@ describe('Authentication startup configuration', () => {
     setConfig('jwt.access.expires', '15m');
     setConfig('jwt.refresh.token', config.get('jwt.access.token'));
     expect(resolve).toThrow('AUTH_CONFIG_DISTINCT_JWT_SECRETS_REQUIRED');
+  });
+
+  it('limits the RPC key to distinct printable credentials in the metadata range', () => {
+    for (const n of [32, 256]) {
+      setConfig('grpc.authService.sharedSecret', 'Aa'.repeat(n / 2));
+      expect(resolve).not.toThrow();
+    }
+    for (const path of ['jwt.access.token', 'jwt.refresh.token', 'captcha.hashPepper']) {
+      setConfig('grpc.authService.sharedSecret', config.get(path));
+      expect(resolve).toThrow('AUTH_CONFIG_DISTINCT_RPC_SECRET');
+    }
   });
 
   it('validates host.origin independently from an explicit trusted list in production', () => {

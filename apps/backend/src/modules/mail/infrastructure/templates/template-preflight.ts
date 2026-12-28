@@ -60,13 +60,13 @@ const compatible = {
 } as const;
 
 // Evaluate one snapshot in the operator's own session. Never read recipients, subjects or payloads.
-export async function checkMailTemplates(db: NodePgDatabase, serviceAccount: string) {
+export async function checkMailTemplates(db: NodePgDatabase, serviceAccount: string, expectedActor: string) {
   return db.transaction(
     async (tx) => {
       await tx.execute(sql`SET LOCAL statement_timeout = '10s'`);
       // Refuse a filtered inventory. This setting raises on applied RLS, it grants no access.
       await tx.execute(sql`SET LOCAL row_security = off`);
-      await operatorLogin(tx, serviceAccount);
+      await operatorLogin(tx, serviceAccount, expectedActor);
       const { rows } = await tx.execute<CatalogRow>(sql`
       SELECT name, "isActive" AS active, "deletedAt" IS NOT NULL AS deleted,
         CASE WHEN "deletedAt" IS NULL AND length(content) <= 262144 THEN content END AS content,

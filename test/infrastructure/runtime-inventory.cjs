@@ -89,6 +89,16 @@ async function inventory(role, cmd, assets) {
   const dist = 'dist/apps/' + app + '/';
   const main = dist + 'apps/' + app + '/src/main.js';
   assert(fs.statSync(main).isFile());
+  const invalid = spawnSync('docker-entrypoint.sh', cmd, {
+    env: { PATH: process.env.PATH, NODE_ENV: 'production', CONFIG_FILE: '/app/package.json' },
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  assert(
+    invalid.status === 1 &&
+      invalid.stderr.trim() === (role === 'auth' ? 'AUTH_SERVICE_BOOTSTRAP_FAILED' : 'BACKEND_BOOTSTRAP_FAILED') &&
+      !invalid.stdout,
+  );
   const proto = dist + 'libs/contracts/auth/auth.proto';
   const definition = require('@grpc/proto-loader').loadSync(proto);
   assert('auth.AuthService' in definition);
@@ -100,14 +110,24 @@ async function inventory(role, cmd, assets) {
     assert.equal(typeof require('./' + source + 'utils/pino-pretty.cjs').default, 'function');
     assert.equal(typeof (await import('./' + source + 'utils/pino-gelf.mjs')).default, 'function');
     assert(fs.statSync(source + 'modules/mail/infrastructure/operator-cli.js').isFile());
-    // Valid YAML with no database section exercises the migration guard before TCP or HTTP.
-    // An empty document would fail earlier in the YAML parser.
-    const failed = spawnSync('docker-entrypoint.sh', cmd, {
-      env: { PATH: process.env.PATH, CONFIG_FILE: '/app/package.json', NODE_ENV: 'production' },
-      encoding: 'utf8',
-      timeout: 15000,
-    });
-    assert(failed.status === 1 && failed.stderr.trim() === 'MIGRATION_DATABASE_CONFIG_INVALID' && !failed.stdout);
+    assert(fs.statSync(source + 'modules/migration/bootstrap-cli.js').isFile());
+    const migration = dist + 'apps/backend/scripts/migrate.cjs';
+    const probe = fs.mkdtempSync('/tmp/profile-');
+    try {
+      // Keep profile and role valid so a missing database, rather than a bad profile, stops the job.
+      const file = probe + '/config.json';
+      for (const profile of ['production', 'test']) {
+        fs.writeFileSync(file, JSON.stringify({ role: 'migrate', host: { environment: profile } }));
+        const failed = spawnSync('docker-entrypoint.sh', profile === 'production' ? ['node', migration] : cmd, {
+          env: { PATH: process.env.PATH, CONFIG_FILE: file, NODE_ENV: profile, APP_PROFILE: profile },
+          encoding: 'utf8',
+          timeout: 15000,
+        });
+        assert(failed.status === 1 && failed.stderr.trim() === 'MIGRATION_DATABASE_CONFIG_INVALID' && !failed.stdout);
+      }
+    } finally {
+      fs.rmSync(probe, { recursive: true });
+    }
   }
   const apk = spawnSync('apk', ['info', '-v'], { encoding: 'utf8' });
   assert.equal(apk.status, 0);

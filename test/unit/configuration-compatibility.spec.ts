@@ -2,18 +2,21 @@ import { mkdtempSync, writeFileSync, rmSync, lstatSync, readFileSync } from 'nod
 import { randomBytes } from 'node:crypto';
 import { tmpdir } from 'node:os';
 import { basename, dirname, join, resolve } from 'node:path';
-import { loadConfiguration, readConfiguration } from '../../libs/common/configuration';
+import { parseLocal } from '../../libs/common/runtime-profile.cjs';
+import { loadConfiguration } from '../../libs/common/configuration';
 import { createAuthTestConfiguration } from '../fixtures/auth.configuration';
 import { resolveAuthConfiguration } from '@libs/auth/auth-configuration';
 
 describe('YAML configuration compatibility', () => {
   let directory = '';
-  const keys = ['CONFIG_FILE', 'CONFIG_COMPAT_PORT', 'CONFIG_COMPAT_HOST'];
+  const keys = ['APP_PROFILE', 'NODE_ENV', 'CONFIG_FILE', 'CONFIG_COMPAT_PORT', 'CONFIG_COMPAT_HOST'];
   let previous: Map<string, string | undefined>;
 
   beforeEach(() => {
     previous = new Map(keys.map((key) => [key, process.env[key]]));
     directory = mkdtempSync(join(tmpdir(), 'backend-config-compat-'));
+    process.env.APP_PROFILE = 'test';
+    process.env.NODE_ENV = 'test';
     process.env.CONFIG_FILE = join(directory, 'configuration.yaml');
     delete process.env.CONFIG_COMPAT_PORT;
     delete process.env.CONFIG_COMPAT_HOST;
@@ -35,7 +38,7 @@ describe('YAML configuration compatibility', () => {
 
   function load(source: string) {
     writeFileSync(join(directory, 'configuration.yaml'), source);
-    return readConfiguration();
+    return parseLocal(source, process.env);
   }
 
   it('preserves nested YAML values and typed environment substitution', () => {
@@ -69,9 +72,9 @@ describe('YAML configuration compatibility', () => {
 
   it('application startup validates authentication configuration after parsing', () => {
     writeFileSync(join(directory, 'configuration.yaml'), JSON.stringify(createAuthTestConfiguration()));
-    expect(() => loadConfiguration()).not.toThrow();
-    writeFileSync(join(directory, 'configuration.yaml'), '{}');
-    expect(() => loadConfiguration()).toThrow('AUTH_CONFIG_');
+    expect(() => loadConfiguration('backend')).not.toThrow();
+    writeFileSync(join(directory, 'configuration.yaml'), '{"host":{"environment":"test"}}');
+    expect(() => loadConfiguration('backend')).toThrow('AUTH_CONFIG_');
   });
 
   it.each([
@@ -85,7 +88,7 @@ describe('YAML configuration compatibility', () => {
     const config = createAuthTestConfiguration();
     config[section] = { ...(config[section] as Record<string, unknown>), ...changes };
     writeFileSync(join(directory, 'configuration.yaml'), JSON.stringify(config));
-    expect(() => loadConfiguration()).toThrow(error);
+    expect(() => loadConfiguration('backend')).toThrow(error);
   });
 
   it.each([
@@ -104,7 +107,12 @@ describe('YAML configuration compatibility', () => {
       process.env.DELIVERY_PAYLOAD_KEYS = JSON.stringify({ v1: randomBytes(32).toString('base64') });
       process.env.CAPTCHA_STORAGE_NAMESPACE = 'fixture';
       writeFileSync(join(directory, 'configuration.yaml'), source);
-      const loaded = loadConfiguration();
+      process.env.APP_PROFILE = process.env.NODE_ENV = filename.includes('production')
+        ? 'production'
+        : filename.includes('test')
+          ? 'test'
+          : 'development';
+      const loaded = loadConfiguration('backend');
       const policy = resolveAuthConfiguration((key) =>
         key
           .split('.')

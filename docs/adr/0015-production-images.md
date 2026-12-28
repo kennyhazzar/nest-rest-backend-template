@@ -8,7 +8,7 @@ Start both build paths from the same digest-pinned Node 22.24.0 Alpine base and 
 
 Use the pinned Alpine 3.25 runtime with updated APKs, CA certificates, libatomic and libstdc++. Copy Node and its entrypoint from the matching builder. Leave npm, Corepack, Yarn, pnpm and the development toolchain behind. Use UID/GID 1000 and preserve the application working directory and writable backend log and upload directories. Never ship a local configuration or credentials. Keep the default-deny Docker context.
 
-Each image carries its compiled contracts, including the proto. The backend also needs four HBS templates, translations, logging transports, the operator CLI, migrations and metadata. The existing entrypoint must stop on migration failure. The auth service never owns migrations.
+Each image carries its compiled contracts, including the proto. The backend also needs four HBS templates, translations, logging transports, the operator CLI, migrations and metadata. The development and test entrypoint stops on migration failure. Production uses [separate release jobs](0019-release-roles.md) and preflight at service startup. The auth service never owns migrations.
 
 ## Trade-offs and verification
 

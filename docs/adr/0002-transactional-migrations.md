@@ -4,7 +4,7 @@ Accepted in M3.
 
 ## Decision
 
-A dedicated PostgreSQL connection owns a session advisory lock across the entire migration run. Each migration file has its own transaction. The runner executes the SQL, verifies the resulting managed catalog and inserts the tracking row before committing. Service startup and the disposable database runner share this executor. The disposable runner first verifies ownership on the connection it passes to the executor.
+A dedicated PostgreSQL connection owns a session advisory lock across the entire migration run. Each migration file has its own transaction. The runner executes the SQL, verifies the resulting managed catalog and inserts the tracking row before committing. The [production migration job](0019-release-roles.md), local image startup and the disposable database runner share this executor. The disposable runner first verifies ownership on the connection it passes to the executor.
 
 Before applying SQL, the runner verifies the database identity and writable state, the journal, SQL files and snapshot metadata. Under the lock it checks that tracking rows form the expected prefix in insertion order, with the original timestamps and checksums. It compares the physical catalog with the expected stage, including managed columns, constraints and indexes. Gaps in generated tracking IDs can follow a rollback. A missing history entry for an already-applied credential migration requires operator investigation.
 

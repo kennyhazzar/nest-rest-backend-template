@@ -32,7 +32,7 @@ Access JWTs contain `sid`, `tv` and `typ=access`. Refresh JWTs use a separate si
 
 The authorization boundary is the authoritative read. A request admitted before a revocation commit may finish; this mechanism does not cancel already running business operations. A new check after completed revocation must reject the old credential. Current role permissions are resolved at each permission decision.
 
-Service and database clocks must be synchronized; JWT/cookie deadlines use integer epoch seconds and PostgreSQL stores timezone-aware timestamps. This is not a distributed clock-skew correction system. Login throttling remains the existing per-process ingress policy; deployments must size Argon2 capacity, configure trusted proxies and apply measured ingress limits. Public login lock/CAPTCHA feedback can reveal account state; uniform forgot-password business responses do not establish global account-enumeration or timing indistinguishability.
+Synchronize application and database clocks. JWT and cookie deadlines use integer epoch seconds and PostgreSQL stores timezone-aware timestamps. Production shares the login and forgot-password IP quotas across replicas. Size Argon2 capacity, configure trusted proxies and apply measured ingress limits. Public login lock and CAPTCHA feedback can reveal account state. Uniform forgot-password business responses alone cannot prevent account enumeration through timing.
 
 | Transition | Effect |
 | --- | --- |
@@ -48,6 +48,27 @@ Short transactions lock user before session and token/proof rows. Password verif
 Refresh consumes its predecessor and inserts one successor in a single transaction. Tokens are returned after commit. Known consumed-token reuse commits revocation of that family and rejects the request; it never revokes unrelated sessions. There is no replay grace period. Two tabs refreshing concurrently, or retrying after an unknown network outcome, can invalidate the winning family. Clients need a shared single-flight refresh policy and must sign in again when state is uncertain. Rotation does not extend the session past its absolute configured refresh lifetime.
 
 Expected denials can have committed security effects: invalid passwords increment counters and consume required CAPTCHA proof; replay revokes a family. Unexpected persistence errors roll back the entire transition. Do not throw an expected denial inside the transaction before these effects commit.
+
+## Auth RPC trust and admission
+
+Keep the auth-service listener on a private network. Production requires mutual TLS. Provide each process its own certificate chain, private key and the CA bundle for the opposite role. The DNS host in the backend's `grpc.authService.url` must match an exact DNS SAN in the server certificate. The server verifies the client chain and requires the backend certificate's exact DNS SAN configured in `grpc.authService.tls.clientDnsName`. Wildcard and common-name fallbacks are disabled. Keep signing authorities dedicated to their respective roles. To rotate trust, install overlapping CA bundles first, rotate leaves, restart or drain both sides to replace existing connections, verify a real RPC, then remove old trust and reconnect. Plaintext is reserved for isolated development and test profiles.
+
+Keep the Node minimum TLS version at 1.2 or higher. Each call also carries exactly one `x-auth-service-key` text metadata value. Use 32–256 printable ASCII characters excluding spaces and commas. Generate this independently of both JWT secrets and the CAPTCHA pepper. Coordinate shared-secret changes across both processes. Reject callers with bad identity, malformed input, no finite deadline, an expired or excessive deadline, or prior cancellation before dispatching a command.
+
+Backend creates one absolute RPC deadline before CQRS dispatch for each of the seven auth mutations. Set `grpc.authService.deadlineMs` to an integer from 250 to 15000 ms, initially 5000. Measure per-method p99, cold TLS setup and Argon2 under load. Leave room for guards, profile reads and response handling in the ingress timeout. A browser disconnect cancels outstanding RPC waiting. Once auth-service admits a command, SQL and password work may complete even if the caller times out or leaves. In particular a wrong password can still consume a proof, lock the account and commit the required notice. The RPC deadline does not bound the full HTTP request or cancel the transaction.
+
+## Client actions when an RPC fails
+
+Disable automatic retries and hedging for these mutations in clients, ingress and proxies. A transport failure can follow a committed operation. Never log credentials, request bodies or RPC metadata.
+
+| Result | Client action |
+| --- | --- |
+| HTTP 503 `SERVICE_UNAVAILABLE` with `error.details.messageKey=user.auth.refreshOutcomeUnknown`, or no refresh response | Stop using the old pair. Discard local tokens, bootstrap CSRF again in browser mode and sign in again. Serialize refresh across tabs and devices sharing a session. Replaying a consumed token revokes that family. |
+| HTTP 503 `SERVICE_UNAVAILABLE` with `user.auth.dependencyUnavailable` | Do not trigger an automatic refresh. This includes service identity failures. Check state separately. The service may already have changed a password or queued mail. Logout or logout-all revocation is unconfirmed. |
+| HTTP 400 `user.auth.invalidInput` | Correct the invalid request. |
+| Ordinary business denial, including 401 for a wrong password | Follow the existing authentication flow and observe lock and CAPTCHA requirements. |
+
+If the HTTP reply is lost, the browser may still hold cookies that the server attempted to clear. A new login does not itself revoke a previous session. Use explicit revocation when required.
 
 ## Lockout, CAPTCHA and recovery
 
@@ -66,8 +87,8 @@ This changes authentication contracts and requires a coordinated deployment.
 - Use `jwt.access.jwtAlgorithm` and `jwt.refresh.jwtAlgorithm`; token duration strings are normalized to integer seconds. Legacy misleading algorithm keys fail validation.
 - Cookie limits are `maxAgeSeconds`, never the old millisecond `maxAge`. Actual Max-Age/Expires cannot exceed JWT/session expiry. Setting/replacement/clearing uses explicit root path and host-only scope. Custom names are read consistently.
 - Browser modes require CSRF. Production requires HTTPS trusted origins, Secure `__Host-` cookies, `Path=/`, no Domain and protected HttpOnly access/refresh/seed cookies. Development insecure loopback cookies have weaker sibling-cookie-injection assumptions and must not be used as production settings.
-- Configure exact `auth.trustedOrigins`; set `host.trustedProxies` to `false` or explicit trusted IP/CIDR entries. Never trust arbitrary X-Real-IP or all proxies by default.
-- Supply independent strong `AUTH_RPC_SECRET` and `CAPTCHA_HASH_PEPPER` values to both apps, corresponding to `grpc.authService.sharedSecret` and `captcha.hashPepper`. RPC callers send the shared caller credential in metadata; direct unauthenticated RPCs fail. Private network/TLS protection is still required: metadata on plaintext gRPC does not provide transport confidentiality.
+- Configure exact `auth.trustedOrigins` and set `host.trustedProxies` to `false` or explicit trusted IP/CIDR entries. Zero-prefix networks are forbidden. Never trust arbitrary X-Real-IP.
+- Supply independent strong `AUTH_RPC_SECRET` and `CAPTCHA_HASH_PEPPER` values to both apps, corresponding to `grpc.authService.sharedSecret` and `captcha.hashPepper`. Follow the RPC trust and admission requirements above.
 - RPC fields are appended, not renumbered. Old clients cannot silently continue without the new caller credential/session/proof contract; deploy backend/auth-service together.
 
 Migration `0001_auth_sessions` preserves legacy row identities and converts raw refresh/reset/dormant magic values to SHA256 digests with PostgreSQL's built-in SHA256. Legacy refresh rows receive already revoked session rows; user epochs advance once, and old reset/magic records are marked used. **All existing sessions must sign in again; old reset links must be requested again.** SID-less access tokens cannot be mapped safely to one device's revocation identity. This is explicit invalidation, not silent row deletion.

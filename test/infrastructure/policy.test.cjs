@@ -7,6 +7,28 @@ const os = require('node:os');
 const { networkPolicy, allocateNetwork } = require('./network.cjs');
 const { FIELDS, validateRecord, writeFailure } = require('./diagnostics.cjs');
 const yaml = require('js-yaml');
+const { runnerEnvironment } = require('./environment.cjs');
+
+test('test children inherit runner discovery settings without ambient app configuration or tracing', () => {
+  const allowed = { PATH: 'bin', CI: 'true', DOCKER_CONTEXT: 'local', M0_TEST_NETWORK_FALLBACK_CIDR: 'none' };
+  assert.deepEqual(
+    runnerEnvironment({
+      ...allowed,
+      ADMIN_PASSWORD: 'unset',
+      PGPASSWORD: 'unset',
+      NODE_OPTIONS: 'unset',
+      DEBUG: '*',
+      GRPC_TRACE: 'all',
+      AWS_SESSION_TOKEN: 'unset',
+      TEST_PROOF_FILE: 'outside',
+      CONFIG_FILE: 'outside',
+      GITHUB_TOKEN: 'unset',
+      NODE_EXTRA_CA_CERTS: 'outside',
+      UNKNOWN_SETTING: 'unspecified',
+    }),
+    allowed,
+  );
+});
 
 test('default network policy uses Docker automatic allocation first', async () => {
   const calls = [];

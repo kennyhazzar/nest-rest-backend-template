@@ -1,4 +1,4 @@
-import { ForbiddenException, Logger, UnauthorizedException } from '@nestjs/common';
+import { ForbiddenException, Logger, ServiceUnavailableException, UnauthorizedException } from '@nestjs/common';
 import { CommandHandler, EventBus, ICommandHandler } from '@nestjs/cqrs';
 import { LoginFailureReason } from '@libs/contracts/auth';
 import { UserRepository } from '../../domain/repositories';
@@ -29,12 +29,15 @@ export class LoginUserHandler implements ICommandHandler<UserLoginCommand> {
   async execute(command: UserLoginCommand): Promise<LoginResult> {
     const { email, password, captchaProof } = command.payload;
 
-    const result = await this.authGateway.login({
-      email,
-      password,
-      captchaProof: captchaProof ?? '',
-      ...command.metadata,
-    });
+    const result = await this.authGateway.login(
+      {
+        email,
+        password,
+        captchaProof: captchaProof ?? '',
+        ...command.metadata,
+      },
+      command.context,
+    );
 
     if (!result.success) {
       this.eventBus.publish(new UserLoginFailedEvent(email));
@@ -68,8 +71,9 @@ export class LoginUserHandler implements ICommandHandler<UserLoginCommand> {
     this.eventBus.publish(new UserLoginSucceededEvent(result.userId, result.email));
     this.logger.log(`User login succeeded: userId=${result.userId} email=${result.email}`);
 
-    const user = await this.userRepository.findById(result.userId);
-    if (!user) throw new UnauthorizedException('user.auth.invalidCredentials');
+    // Issuance has committed. A subsequent read failure cannot safely re-run the login.
+    const user = await this.userRepository.findById(result.userId).catch(() => null);
+    if (!user) throw new ServiceUnavailableException('user.auth.dependencyUnavailable');
 
     return {
       tokens: { accessToken: result.accessToken, refreshToken: result.refreshToken },

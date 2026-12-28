@@ -157,7 +157,7 @@ function expectedAssets(role) {
       sources.push('apps/backend/src/options/templates/' + template + '.hbs');
   }
   for (const file of sources) {
-    const destination = /^(libs\/|apps\/backend\/src\/)/.test(file) ? dist + file : file;
+    const destination = /^(libs\/|apps\/backend\/(?:src|scripts)\/)/.test(file) ? dist + file : file;
     hashes[destination] = createHash('sha256')
       .update(fs.readFileSync(path.join(ROOT, file)))
       .digest('hex');

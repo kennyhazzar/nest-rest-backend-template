@@ -22,6 +22,7 @@ export class AllExceptionFilter extends BaseExceptionFilter<HttpException> {
     const ctx = host.switchToHttp();
     const response = ctx.getResponse<FastifyReply>();
     const request = ctx.getRequest<FastifyRequest>();
+    if (response.raw?.destroyed || response.raw?.writableEnded) return;
 
     // Detect pg/Drizzle database errors BEFORE reading exception.message
     // to prevent leaking table names, constraint names, and column data.

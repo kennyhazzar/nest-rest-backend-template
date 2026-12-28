@@ -26,7 +26,7 @@ ENV NODE_ENV=production
 COPY --from=base /app/package.json ./
 COPY --from=prod-deps /app/node_modules ./node_modules
 COPY --from=build /app/dist/apps/backend ./dist/apps/backend
-COPY --from=build /app/apps/backend/scripts ./apps/backend/scripts
+COPY --from=build /app/apps/backend/scripts ./dist/apps/backend/apps/backend/scripts
 COPY --from=build /app/drizzle ./drizzle
 RUN mkdir -p /app/upload /app/logs && chown node:node /app/upload /app/logs
 
@@ -35,4 +35,4 @@ EXPOSE 3000
 USER node
 ENTRYPOINT ["docker-entrypoint.sh"]
 
-CMD ["sh", "-c", "node apps/backend/scripts/migrate.cjs && node dist/apps/backend/apps/backend/src/main.js"]
+CMD ["sh", "-ec", "case \"$APP_PROFILE\" in development|test) node dist/apps/backend/apps/backend/scripts/migrate.cjs ;; esac; exec node dist/apps/backend/apps/backend/src/main.js"]

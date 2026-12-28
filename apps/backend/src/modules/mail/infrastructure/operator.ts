@@ -50,7 +50,8 @@ export function parseOperatorRequest(input: unknown): OperatorRequest {
     !uuid(value.mailRef) ||
     !Number.isSafeInteger(value.expectedCycle) ||
     Number(value.expectedCycle) < 0 ||
-    !['close_case', 'rearm_publication', 'replace_proven_unsent'].includes(String(value.action))
+    typeof value.action !== 'string' ||
+    !['close_case', 'rearm_publication', 'replace_proven_unsent'].includes(value.action)
   )
     return deny('invalid_operator_request');
   if (
@@ -75,13 +76,18 @@ export function parseOperatorRequest(input: unknown): OperatorRequest {
   return value as unknown as OperatorRequest;
 }
 
-export async function operatorLogin(tx: Pick<DeliveryTransaction, 'execute'>, serviceAccount: string): Promise<string> {
+export async function operatorLogin(
+  tx: Pick<DeliveryTransaction, 'execute'>,
+  serviceAccount: string,
+  expectedActor: string,
+): Promise<string> {
   const { rows } = await tx.execute<{ actor: string }>(sql`
   SELECT member.rolname AS actor FROM pg_catalog.pg_roles member
   JOIN pg_catalog.pg_roles privileges ON privileges.rolname='m3_delivery_operator' AND NOT privileges.rolcanlogin
   WHERE member.rolname=session_user AND current_user=session_user AND member.rolcanlogin AND NOT member.rolsuper
     AND member.rolname <> ${serviceAccount} AND pg_catalog.pg_has_role(member.oid,privileges.oid,'MEMBER')`);
-  return rows[0]?.actor ?? deny('operator_forbidden');
+  if (!rows[0] || rows[0].actor !== expectedActor) return deny('operator_forbidden');
+  return rows[0].actor;
 }
 
 function reason(action: Action): string {
@@ -94,13 +100,14 @@ function reason(action: Action): string {
 export async function applyOperatorRequest(
   db: NodePgDatabase,
   serviceAccount: string,
+  expectedActor: string,
   vault: PayloadVault,
   input: unknown,
 ): Promise<{ requestId: string; replacementMailRef: string | null }> {
   const request = parseOperatorRequest(input);
   const normalized = canonicalJson(request);
   return db.transaction(async (tx) => {
-    const actor = await operatorLogin(tx, serviceAccount);
+    const actor = await operatorLogin(tx, serviceAccount, expectedActor);
     // Serialize equal request IDs even when they reference different mails.
     await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${request.requestId}::text, 78334))`);
     const [prior] = await tx

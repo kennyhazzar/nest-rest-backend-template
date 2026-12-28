@@ -173,7 +173,12 @@ export async function recordNotification(
 ): Promise<NotificationDecision> {
   if (!uuidPattern.test(input.operationId)) throw new Error('delivery.invalid_operation');
   const [account] = await tx
-    .select()
+    .select({
+      id: user.id,
+      email: user.email,
+      notificationChannels: user.notificationChannels,
+      tokenVersion: user.tokenVersion,
+    })
     .from(user)
     .where(and(eq(user.id, input.userId), isNull(user.deletedAt)))
     .for('update');

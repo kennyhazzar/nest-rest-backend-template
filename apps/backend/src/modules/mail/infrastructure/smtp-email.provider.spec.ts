@@ -32,9 +32,30 @@ describe('SMTP configuration', () => {
     ).toMatchObject({ secure: true });
     expect(
       readSmtpEmailConfiguration(
-        new ConfigService({ host: { environment: 'production' }, mailer: { ...settings, port: 587 } }),
+        new ConfigService({
+          host: { environment: 'production' },
+          mailer: { ...settings, host: 'smtp.example.test', port: 587 },
+        }),
       ),
-    ).toMatchObject({ secure: false, requireTLS: true });
+    ).toMatchObject({
+      secure: false,
+      requireTLS: true,
+      tls: { servername: 'smtp.example.test', rejectUnauthorized: true },
+    });
+  });
+
+  it('requires a verified transport and a DNS name in production', () => {
+    const config = (options: Record<string, unknown>) =>
+      new ConfigService({
+        host: { environment: 'production' },
+        mailer: { ...settings, host: 'smtp.example.test', ...options },
+      });
+    expect(() => readSmtpEmailConfiguration(config({ requireTLS: false }))).toThrow('email.configuration.requireTLS');
+    expect(() => readSmtpEmailConfiguration(config({ host: '127.0.0.1' }))).toThrow();
+    expect(readSmtpEmailConfiguration(config({ secure: true, requireTLS: false }))).toMatchObject({
+      secure: true,
+      tls: { rejectUnauthorized: true, servername: 'smtp.example.test', minVersion: 'TLSv1.2' },
+    });
   });
 
   it.each([

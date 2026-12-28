@@ -3,6 +3,7 @@ import { createHmac, timingSafeEqual } from 'node:crypto';
 import { Injectable, Logger } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 
+import { argon2Options, hashArgon2Password } from './argon2-hash';
 import { PasswordHashType } from './password-hash-type.enum';
 import { PasswordService } from './password.service';
 
@@ -19,18 +20,6 @@ export class PasswordServiceAdapter extends PasswordService {
   /** Algorithm for legacy HMAC hashing */
   private readonly hmacAlgorithm: string;
 
-  /**
-   * Argon2id parameters according to OWASP 2024 recommendations
-   * @see https://cheatsheetseries.owasp.org/cheatsheets/Password_Storage_Cheat_Sheet.html
-   */
-  private readonly argon2Options: argon2.Options & { raw?: false } = {
-    type: argon2.argon2id,
-    memoryCost: 65536, // 64 MiB
-    timeCost: 3, // 3 iterations
-    parallelism: 4, // 4 threads
-    hashLength: 32, // 32 bytes
-  };
-
   constructor(private readonly configService: ConfigService) {
     super();
     this.hmacSecret = this.configService.getOrThrow<string>('jwt.access.token');
@@ -41,7 +30,7 @@ export class PasswordServiceAdapter extends PasswordService {
    * Hashes password using Argon2id
    */
   async hashPassword(password: string): Promise<string> {
-    return argon2.hash(password.normalize(), this.argon2Options);
+    return hashArgon2Password(password);
   }
 
   /**
@@ -90,7 +79,7 @@ export class PasswordServiceAdapter extends PasswordService {
 
     // Check if Argon2 parameters are up to date
     try {
-      return argon2.needsRehash(hash, this.argon2Options);
+      return argon2.needsRehash(hash, argon2Options);
     } catch {
       return true;
     }

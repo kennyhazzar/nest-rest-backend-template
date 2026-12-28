@@ -54,7 +54,7 @@ NestJS REST API template with CQRS, CASL authorization, cookie/JWT authenticatio
 | Logging             | `nestjs-pino` (Pino), optional Graylog/Elasticsearch transports     |
 | Config              | `@nestjs/config` + custom YAML loader with `${VAR}` env substitution |
 | Validation          | `class-validator` / `class-transformer`                             |
-| API docs            | `@nestjs/swagger`, served at `/api/docs`                             |
+| API docs            | `@nestjs/swagger` at `/api/docs` in development/test                             |
 | Tests               | Jest (unit / integration / e2e, separate configs)                   |
 | Package manager     | pnpm (via Corepack) — see [Dependencies](#dependencies)              |
 
@@ -180,30 +180,26 @@ For a bare-metal (non-Docker) dev loop:
 
 ```bash
 cp config.yaml.example config.yaml
+# In each terminal, set both values in the launching environment.
+export APP_PROFILE=development NODE_ENV=development
 # Configure dedicated development services and required environment values.
 pnpm drizzle:migrate
 pnpm start:auth-service:dev            # terminal 1
 pnpm start:dev                         # terminal 2
 ```
 
-Provide the required variables through the shell or a local `.env` file used by both the migration script and application. The test runner described below provisions its own services and does not reuse this configuration.
+In PowerShell set `$env:APP_PROFILE = 'development'` and `$env:NODE_ENV = 'development'` in each terminal. Keep the two selectors outside dotenv. Application variables can come from the shell or a development-only local dotenv file. The disposable runner generates its own test profile.
 
 ## Configuration
 
-Config is **YAML-first**, not raw `process.env` reads scattered through the code. `apps/backend/src/config/configuration.ts` loads a YAML file and substitutes `${VAR}` placeholders from the environment before parsing:
-
-- `${VAR}` — replaced with the env var, or empty string if unset
-- `${VAR:-default}` — falls back to `default` if unset
-- `${VAR:?message}` — **throws at boot** if unset (used for every secret)
-
-Which file loads is controlled by `CONFIG_FILE` (defaults to `config.yaml`, or `config.test.yaml` when `NODE_ENV=test`). Access values via `ConfigService.get('jwt.access.token')`-style dot paths — never `process.env.X` directly in application code.
+[The shared loader](libs/common/runtime-profile.cjs) requires matching `APP_PROFILE`, `NODE_ENV` and YAML `host.environment`. The process chooses its role. Development reads `config.yaml` and test uses `config.test.yaml` unless `CONFIG_FILE` points elsewhere. These profiles preserve local substitution before parsing. In production, set an absolute `CONFIG_FILE` per role. YAML parses first. Each placeholder must occupy a whole scalar. `${VAR}` and `${VAR:?message}` require a value, `${VAR:-default}` supplies a fallback. Only declared types are converted. Dotenv loading and direct Nest environment fallback are disabled. See the [production runbook](docs/production-deployment.md).
 
 | File                              | Used for                                                        |
 | ---------------------------------- | ---------------------------------------------------------------- |
 | `config.yaml.example`               | Documented template — copy to `config.yaml` for local, non-Docker dev |
-| `config.production.yaml.example`    | Documented template for a production deployment                  |
+| `config.production.yaml.example`    | Backend only. Use separate auth, migrate, bootstrap and operator examples                  |
 | `config.test.yaml.example`          | Reference only; actual disposable configuration is generated outside the repository |
-| `docker/config.docker.yaml`         | Mounted into the `backend` container by `docker-compose.yaml`    |
+| `docker/config.docker.yaml`         | Development backend. `docker/config.auth.yaml` supplies auth independently    |
 | `docker/.env.example`               | Secrets/ports consumed by `docker-compose.yaml` and `config.docker.yaml` |
 
 Key top-level config sections (see `config.yaml.example` for the full annotated list):
@@ -211,16 +207,16 @@ Key top-level config sections (see `config.yaml.example` for the full annotated 
 | Section     | Controls                                                                 |
 | ----------- | ------------------------------------------------------------------------- |
 | `host`      | hostname/port/origin/environment                                         |
-| `database`  | Postgres connection (or a single `uri`)                                  |
+| `database`  | Structured PostgreSQL endpoint and credentials, verified TLS in production                                  |
 | `redis`     | Redis connection, backs BullMQ and the captcha pool                      |
 | `jwt`       | access/refresh secrets, algorithms, expiry                               |
 | `auth`      | `mode` (`HYBRID`/`COOKIES_ONLY`/`RESPONSE_ONLY`), cookie flags, CSRF toggle |
 | `security`  | `encryptionKey` for field-level AES-256-GCM encryption                    |
-| `admin`     | bootstrap admin email/password                                            |
-| `swagger`   | enable + optional Basic Auth in front of `/api/docs`                      |
-| `s3`        | object storage credentials/endpoint (optional — file uploads no-op without it) |
+| `admin`     | initial installation only in production                                            |
+| `swagger`   | development/test documentation only, prohibited in production                      |
+| `s3`        | S3 endpoint, credentials and versioned private bucket |
 | `mailer`    | Required SMTP provider configuration; invalid/missing values fail at boot |
-| `throttle`  | global rate-limit window/limit                                            |
+| `throttle`  | local defaults and dedicated production Redis for login and recovery                                            |
 | `graylog`   | optional GELF log shipping                                                |
 | `kibana`    | optional Elasticsearch log shipping (via `pino-elasticsearch`)            |
 
@@ -273,7 +269,7 @@ Submission outcomes are deliberately separate:
 
 Use `mail.state` and the attempt ledger for submission outcomes. Known temporary rejections have bounded retries. Partial acceptance, ambiguous transport errors and a lost acknowledgement after dispatch require an operator decision. A delivery receipt requires a separate external mechanism. See [recovery operations](docs/data-recovery.md).
 
-SMTP connection/greeting/socket timeouts default to 5 seconds and the overall send deadline to 10 seconds. Native per-message cancellation closes the owned connection; an already-aborted signal prevents dispatch. Shutdown hooks are enabled for SIGINT/SIGTERM: the adapter stops new work, aborts active sends, awaits their completion and closes its transport. TLS certificate validation stays enabled. Port 465 defaults to implicit TLS; production non-implicit SMTP defaults to required STARTTLS. Mailpit uses `secure: false`, `requireTLS: false` and needs no credentials. Raw SMTP logging is disabled, and submission logs contain only category/counts, with no addresses, subjects, bodies, reset links, credentials or provider message IDs.
+SMTP connection/greeting/socket timeouts default to 5 seconds and the overall send deadline to 10 seconds. Native per-message cancellation closes the owned connection; an already-aborted signal prevents dispatch. Shutdown hooks are enabled for SIGINT/SIGTERM: the adapter stops new work, aborts active sends, awaits their completion and closes its transport. TLS certificate validation stays enabled. Port 465 defaults to implicit TLS; production requires implicit TLS or mandatory STARTTLS. Development Mailpit uses `secure: false`, `requireTLS: false` and needs no credentials. Raw SMTP logging is disabled, and submission logs contain only category/counts, with no addresses, subjects, bodies, reset links, credentials or provider message IDs.
 
 #### Local SMTP configuration
 
@@ -345,11 +341,11 @@ The access-log audit trail is populated by event handlers (`admin/application/ha
 
 | Method | Path            | Checks                                          |
 | ------ | ---------------- | -------------------------------------------------- |
-| GET    | `/health`         | DB ping + heap/RSS memory thresholds (`@nestjs/terminus`) |
-| GET    | `/health/ready`   | DB ping only                                       |
-| GET    | `/health/live`    | Process liveness (no dependencies)                 |
+| GET    | `/api/v1/health`         | DB ping + heap/RSS memory thresholds (`@nestjs/terminus`) |
+| GET    | `/api/v1/health/ready`   | DB ping only                                       |
+| GET    | `/api/v1/health/live`    | Process liveness (no dependencies)                 |
 
-Exempt from global rate limiting (`@SkipThrottle()`) and from the global `/api/v1` prefix (see `main.ts` — `internal/v1/*` is excluded), so orchestrators can hit it predictably.
+Only the probe network may reach these versioned routes. They skip request throttling. Readiness checks PostgreSQL only. Test auth RPC, quotas and delivery separately. See the [route policy](docs/ingress.md).
 
 ### Migration
 
@@ -397,7 +393,7 @@ pnpm drizzle:generate     # diff schema/*.schema.ts against drizzle/migrations, 
 pnpm drizzle:migrate       # apply pending migrations (apps/backend/scripts/migrate.cjs)
 ```
 
-Migrations are plain SQL files under `drizzle/migrations/`, applied via a custom runner (not `drizzle-kit migrate`) that tracks applied hashes in `drizzle.__drizzle_migrations` — this runs automatically as the first step of the Docker image's container command (see [Deployment](#deployment)).
+Migrations are plain SQL files under `drizzle/migrations/`, applied via a custom runner (not `drizzle-kit migrate`) that tracks applied hashes in `drizzle.__drizzle_migrations`. Development and test images run the migrator on startup. Production runs a separate release job before either application starts.
 
 The migration runner holds one PostgreSQL session advisory lock, verifies the recorded prefix against local SQL and physical schema, and commits each migration together with its tracking entry. Forward SQL uses Drizzle statement breakpoints. The two immutable historical migrations have an exact-byte compatibility adapter. Read the [maintenance procedure](docs/data-recovery.md) before upgrading an existing deployment.
 
@@ -418,6 +414,8 @@ pnpm test:all              # unit, integration, then the build + E2E sequence
 pnpm test:coverage         # reporting + component regression gate
 pnpm test:coverage:strict  # separate 85% lines/branches objective; currently unmet
 ```
+
+Certificate tests require OpenSSL 3 on PATH or the copy bundled with Git for Windows in its standard installation directory. The disposable Docker tier also exercises separate production logins, verified transports, two replicas and an HTTPS test proxy.
 
 Integration/E2E commands use `test/infrastructure/run.cjs`. Integration starts only PostgreSQL and Redis. E2E additionally starts MinIO and Mailpit, runs the compiled auth-service and initializes the real backend through `test/setup/app.ts`. Production and E2E share `apps/backend/src/bootstrap.ts`: Fastify options, cookies, multipart, CORS, Helmet, request IDs, API prefix, validation, interceptors, filters and Swagger.
 
@@ -497,32 +495,25 @@ The Docker job requires a physical production inventory, a CycloneDX SBOM and a 
 
 `.github/workflows/coverage-objective.yml` is a manually triggered strict coverage check. Its expected failure while coverage is below 85% is visible; required baseline gates do not use `continue-on-error` to hide failures. Local checks and workflow inspection do not prove a successful GitHub-hosted run; that requires a real run after publishing the changes.
 
-See [AGENTS.md](AGENTS.md) for commands, ownership constraints, architecture boundaries and generated-artifact rules. M0 establishes a safe engineering baseline; security/session/delivery findings and wider documentation cleanup remain subsequent modernization work.
+See [AGENTS.md](AGENTS.md) for commands, ownership constraints, architecture boundaries and generated-artifact rules. Deployment verification and risk acceptance are specific to each installation.
 
 ## Deployment
 
-`docker/docker-compose.yaml` defines the full local/production-shaped stack:
+`docker/docker-compose.yaml` defines a persistent development stack only:
 
 | Service      | Image                    | Purpose                                    |
 | ------------- | --------------------------- | ---------------------------------------------- |
 | `postgres`     | `postgres:17-alpine`        | primary database                                |
 | `redis`        | `redis:8-alpine`            | BullMQ transport + CAPTCHA hints                    |
-| `minio`        | `minio/minio`               | S3-compatible object storage                    |
-| `minio-init`   | `minio/mc`                  | one-shot bucket creation + versioning           |
+| `minio`        | built from `docker/minio`               | S3-compatible object storage                    |
+| `minio-init`   | same pinned build                  | one-shot bucket creation + versioning           |
 | `mailpit`      | `axllent/mailpit`           | local SMTP catcher + web UI (dev/test only)     |
 | `auth-service` | built from `docker/auth-service.Dockerfile` | gRPC-only credential/token service, capped at `cpus: 4.0` |
 | `backend`      | built from `docker/backend.Dockerfile` | the API itself, dials `auth-service` via gRPC (`AUTH_SERVICE_GRPC_URL`) |
 
-Both images use the pinned Node 22.24.0 Alpine build stage and a separate frozen production install from the same lockfile. The [runtime stage](docs/adr/0015-production-images.md) runs as `node` on Alpine 3.25 with the matching Node binary, production dependencies and the service's compiled tree. Nest copies `auth.proto` beside the compiled contracts. The backend includes translations, four HTML/HBS files, CJS/ESM logging transports, migration scripts and Drizzle history. It runs `node apps/backend/scripts/migrate.cjs && node dist/apps/backend/apps/backend/src/main.js` before accepting HTTP traffic. Backend replicas share a migration lock per database. Auth-service uses the shared database without running migrations.
+Both images use the pinned Node 22.24.0 Alpine build stage and a separate frozen production install from the same lockfile. The [runtime stage](docs/adr/0015-production-images.md) runs as `node` on Alpine 3.25 with the matching Node binary, production dependencies and the service's compiled tree. Nest copies `auth.proto` beside the compiled contracts. The backend includes translations, four HTML/HBS files, CJS/ESM logging transports, migration scripts and Drizzle history. Development and disposable test containers run the migrator before starting HTTP. The production services require a current history and an initialized catalog.
 
-Steps for a real deployment:
-
-1. Copy `config.production.yaml.example` → your production config; mount it wherever `CONFIG_FILE` points (see `docker-compose.yaml`'s `backend.volumes` for the pattern).
-2. Provide every `${VAR:?...}` referenced in that file as a real secret — the app **refuses to boot** if any required one is missing (fail-fast by design, not a runtime surprise).
-3. Use HTTPS trusted origins, Secure host-only `__Host-` cookies with `Path=/`, CSRF for browser modes and an explicit trusted-proxy allowlist (default: none). Supply distinct RPC, CAPTCHA and delivery keys and a deployment-specific CAPTCHA storage namespace. Follow [authentication migration notes](docs/authentication.md) for the required coordinated deployment and legacy sign-in/reset-link invalidation.
-4. Set real `swagger.user`/`swagger.password` (Basic Auth in front of `/api/docs`) or disable Swagger entirely in production.
-5. Point `s3.*` at your real object storage and configure `mailer.*` for a real SMTP relay, including TLS and credentials as described in [Mail](#mail). Missing/invalid mail configuration fails at boot.
-6. `docker compose --env-file docker/.env -f docker/docker-compose.yaml up -d` (or run the built image directly against your own Postgres/Redis/S3).
+For production, follow the [coordinated rollout](docs/production-deployment.md), [PostgreSQL grants](docs/postgres-roles.md) and [ingress allowlist](docs/ingress.md). Provision distinct credentials, mount the appropriate configuration and trust material for each role, run the migration and installation jobs, then start auth-service and backend. Keep the development Compose stack isolated from deployment targets.
 
 ## Dependencies
 

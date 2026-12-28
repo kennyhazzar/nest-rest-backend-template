@@ -4,7 +4,8 @@ import { CqrsModule } from '@nestjs/cqrs';
 import { ClientsModule, Transport } from '@nestjs/microservices';
 import { PassportModule } from '@nestjs/passport';
 
-import { AUTH_GRPC_CLIENT, AUTH_PACKAGE_NAME, resolveAuthProtoPath } from '@libs/contracts/auth';
+import { AUTH_GRPC_CLIENT } from '@libs/contracts/auth';
+import { authClientOptions } from '@libs/contracts/auth/grpc-credentials';
 import { CaslAbilityFactory } from '../../factories/casl-ability.factory';
 import {
   UserRepository,
@@ -95,11 +96,10 @@ const QueryHandlers = [
         name: AUTH_GRPC_CLIENT,
         useFactory: (configService: ConfigService) => ({
           transport: Transport.GRPC,
-          options: {
-            package: AUTH_PACKAGE_NAME,
-            protoPath: resolveAuthProtoPath(),
-            url: configService.getOrThrow<string>('grpc.authService.url'),
-          },
+          options: authClientOptions(
+            configService.getOrThrow('grpc.authService'),
+            configService.getOrThrow('host.environment'),
+          ),
         }),
         inject: [ConfigService],
       },

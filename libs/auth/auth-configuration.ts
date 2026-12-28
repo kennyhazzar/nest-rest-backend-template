@@ -1,4 +1,4 @@
-import { isIP } from 'node:net';
+import { BlockList, isIP } from 'node:net';
 import type { Algorithm } from 'jsonwebtoken';
 // eslint-disable-next-line @typescript-eslint/no-require-imports -- Static import of an export-equals callable under the CommonJS emitter.
 import ms = require('ms');
@@ -114,10 +114,17 @@ function trustedProxies(value: unknown): false | string[] {
     const version = isIP(ip);
     if (
       !version ||
+      ip.includes('%') ||
       extra !== undefined ||
-      (prefix !== undefined && (!/^\d+$/.test(prefix) || Number(prefix) > (version === 4 ? 32 : 128)))
+      (prefix !== undefined && (!/^[1-9]\d*$/.test(prefix) || Number(prefix) > (version === 4 ? 32 : 128)))
     ) {
       return invalid('TRUSTED_PROXIES');
+    }
+    // proxy-addr maps IPv4 peers into IPv6 before matching an IPv6 network.
+    if (version === 6 && prefix && Number(prefix) <= 96) {
+      const network = new BlockList();
+      network.addSubnet(ip, Number(prefix), 'ipv6');
+      if (network.check('::ffff:0:0', 'ipv6')) return invalid('TRUSTED_PROXIES');
     }
   }
   return value as string[];
@@ -139,6 +146,12 @@ export function resolveAuthConfiguration(get: AuthConfigurationGetter): AuthConf
   integer(get('captcha.proofTtlSeconds'), 180, 'captcha.proofTtlSeconds', MAX_CAPTCHA_TTL_SECONDS);
   if (access.durationSeconds > refresh.durationSeconds) return invalid('ACCESS_EXCEEDS_SESSION');
   if (access.secret === refresh.secret) return invalid('DISTINCT_JWT_SECRETS_REQUIRED');
+  const rpcSharedSecret = secret(get, 'grpc.authService.sharedSecret');
+  const captchaHashPepper = secret(get, 'captcha.hashPepper');
+  // gRPC combines repeated text metadata with commas. A combined value must never be a valid credential.
+  if (!/^[!-~]{32,256}$/.test(rpcSharedSecret) || rpcSharedSecret.includes(',')) return invalid('RPC_METADATA');
+  if ([access.secret, refresh.secret, captchaHashPepper].includes(rpcSharedSecret))
+    return invalid('DISTINCT_RPC_SECRET');
   const mode = get('auth.mode') ?? AuthMode.HYBRID;
   if (!Object.values(AuthMode).includes(mode as AuthMode)) return invalid('MODE');
   const csrf = {
@@ -194,8 +207,8 @@ export function resolveAuthConfiguration(get: AuthConfigurationGetter): AuthConf
     mode: mode as AuthMode,
     csrf,
     cookies,
-    rpcSharedSecret: secret(get, 'grpc.authService.sharedSecret'),
-    captchaHashPepper: secret(get, 'captcha.hashPepper'),
+    rpcSharedSecret,
+    captchaHashPepper,
     trustedOrigins: trustedOrigins(get, production),
     trustedProxies: trustedProxies(get('host.trustedProxies')),
   };
