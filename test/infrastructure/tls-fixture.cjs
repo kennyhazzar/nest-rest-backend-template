@@ -73,6 +73,50 @@ function issueAuthority(directory, name) {
         (dnsNames.length ? 'subjectAltName=' + dnsNames.map((n) => 'DNS:' + n).join(',') + '\n' : ''),
       { flag: 'wx' },
     );
+    if (days < 0) {
+      // Some OpenSSL versions reject negative x509 -days. Issue a real expired
+      // leaf with an ordered validity interval, using only this fixture's CA.
+      writeFileSync(base + '.index', '', { flag: 'wx' });
+      writeFileSync(
+        base + '.ca.cnf',
+        [
+          '[ca]',
+          'default_ca = fixture',
+          '[fixture]',
+          'database = ' + leaf + '.index',
+          'serial = ' + leaf + '.serial',
+          'new_certs_dir = .',
+          'default_md = sha256',
+          'policy = subject',
+          '[subject]',
+          'commonName = supplied',
+        ].join('\n') + '\n',
+        { flag: 'wx' },
+      );
+      openssl(
+        'ca',
+        '-batch',
+        '-notext',
+        '-rand_serial',
+        '-config',
+        base + '.ca.cnf',
+        '-cert',
+        caFile,
+        '-keyfile',
+        caKey,
+        '-startdate',
+        '200101000000Z',
+        '-enddate',
+        '200102000000Z',
+        '-in',
+        base + '.csr',
+        '-extfile',
+        base + '.cnf',
+        '-out',
+        certFile,
+      );
+      return { certFile, keyFile };
+    }
     openssl(
       'x509',
       '-req',
